@@ -60,7 +60,7 @@ LINKEDIN_URL = 'https://www.linkedin.com/in/th%C3%A9ophile-s%C3%A9n%C3%A9chal-51
 # Dons (facultatif) : lien de la page Ko-fi. Vide = rien ne s'affiche dans l'app.
 KOFI_URL = os.getenv('KOFI_URL', '').strip()
 if KOFI_URL and not KOFI_URL.startswith('https://'): KOFI_URL = ''
-ASSET_VERSION = '2026.11.21b'
+ASSET_VERSION = '2026.11.22a'
 
 # Utilisateurs actifs = au moins une connexion sur cette période (affiché sur la page de connexion)
 ACTIVE_WINDOW_DAYS = 31
@@ -305,7 +305,8 @@ def _data_version(activities):
 # 6. FONCTIONS UTILITAIRES
 # ============================================================
 M_PER_DEG = 111320.0
-MAX_COMMUNES = 300   # communes analysées au maximum (les plus fréquentées d'abord)
+MAX_COMMUNES = 1000  # communes analysées au maximum (les plus fréquentées d'abord)
+OUTLINES_SENT = 150  # contours inclus dans la réponse de la carte (les autres à la demande)
 
 def _dlon(lat_c, dlat):
     """Largeur d'un bloc en degrés de longitude à cette latitude, pour des blocs vraiment carrés
@@ -335,6 +336,21 @@ def commune_cells(geom, dlat):
     la, lo = np.array(lats), np.array(lons)
     inside = shapely.contains_xy(geom, la, lo)
     return {(round(float(x), 6), round(float(y), 6)) for x, y in zip(la[inside], lo[inside])}
+
+def commune_keys(geom, dlat):
+    """Mêmes blocs que commune_cells, en clés entières (acces.ij_keys) : bien plus rapide pour le précalcul."""
+    min_lat, min_lon, max_lat, max_lon = geom.bounds
+    I_all, J_all = [], []
+    for i in range(math.floor(min_lat / dlat), math.ceil(max_lat / dlat) + 1):
+        dl = _dlon(i * dlat, dlat)
+        js = np.arange(math.floor(min_lon / dl), math.ceil(max_lon / dl) + 1, dtype=np.int64)
+        I_all.append(np.full(len(js), i, np.int64)); J_all.append(js)
+    if not I_all: return np.empty(0, np.int64)
+    I, J = np.concatenate(I_all), np.concatenate(J_all)
+    lat = np.round(I * dlat, 6)
+    lon = np.round(J * (dlat / np.maximum(0.05, np.cos(np.radians(I * dlat)))), 6)
+    inside = shapely.contains_xy(geom, lat, lon)
+    return acces.ij_keys(I[inside], J[inside])
 
 def get_current_iso_period():
     year, week, _ = datetime.now().isocalendar()
@@ -381,6 +397,25 @@ def _valid_token():
             print(f"Mise à jour du jeton : {e}")
     return d['access_token']
 
+POLY_SIMPLIFY_M = 5.0     # précision gardée : points retirés s'ils sont à moins de 5 m de la ligne (Strava : ~1 m)
+
+def lighten_polyline(enc):
+    """Tracé allégé pour le stockage : simplifié à 5 m près (environ 80 % de place en moins sur un tracé dense).
+    Coordonnées non arrondies : l'arrondi faisait bouger des blocs pour presque aucun gain.
+    Effet mesuré sur les blocs de 100 m : moins de 1 % basculent au bord de la marge de 20 m, autant gagnés que perdus.
+    En cas de souci, le tracé d'origine est gardé."""
+    try:
+        pts = polyline.decode(enc)
+        if len(pts) < 3: return enc
+        kx = math.cos(math.radians(sum(p[0] for p in pts) / len(pts)))
+        simp = shapely.LineString([(lo * kx, la) for la, lo in pts]).simplify(POLY_SIMPLIFY_M / 111320, preserve_topology=False)
+        out = [(round(y, 5), round(x / kx, 5)) for x, y in simp.coords]
+        if len(out) < 2: return enc
+        light = polyline.encode(out)
+        return light if len(light) < len(enc) else enc
+    except Exception:
+        return enc
+
 def _clean_activity(act):
     start_utc = act.get('start_date') or act['start_date_local']
     return {
@@ -388,7 +423,7 @@ def _clean_activity(act):
         'type': act['type'],
         'start_date_local': act['start_date_local'],
         'start_epoch': int(datetime.fromisoformat(start_utc.replace('Z', '+00:00')).timestamp()),
-        'polyline': act['map']['summary_polyline'],
+        'polyline': lighten_polyline(act['map']['summary_polyline']),
         'distance': act.get('distance', 0) or 0,
     }
 
@@ -656,6 +691,9 @@ def api_historique():
         return jsonify({"done": True})
     if not _quota_ok():
         return jsonify({"done": False, "paused": True, "jusqu_a": _hist_label(before)})
+    cap_max = _history_cap()
+    if not cap_max:   # base presque pleine : on garde seulement les sorties récentes
+        return jsonify({"done": False, "paused": True, "jusqu_a": _hist_label(before)})
     token = _valid_token()
     info = {}
     acts = _fetch_strava(token, before=before, max_pages=HISTORY_PAGES_PER_CALL, info=info)
@@ -669,7 +707,7 @@ def api_historique():
         if not fresh:
             return jsonify({"done": False, "paused": True, "jusqu_a": _hist_label(before)})
         have = conn.execute(text("SELECT COUNT(*) FROM activities WHERE athlete_id = :a"), {"a": aid}).scalar() or 0
-        room = max(0, HISTORY_MAX_ACTIVITIES - have)
+        room = max(0, cap_max - have)
         if len(acts) > room:
             acts.sort(key=lambda x: x['start_epoch'], reverse=True)
             acts, capped = acts[:room], True
@@ -1594,84 +1632,123 @@ def _activities_data(sel_year, sel_sport, grid_meters):
     # CALCUL DES VILLES
     # ========================================================
     if filtered_cell_acts and DB_URL:
-        identified_cities = {}
-        probe_weight = defaultdict(int)
-        for (lat, lon), acts_in in filtered_cell_acts.items():
-            probe_weight[(round(lat, 2), round(lon, 2))] += len(acts_in)
-        probe_list = sorted(probe_weight, key=probe_weight.get, reverse=True)
-        batch_size = 500
-        swap = lambda x, y, z=None: (y, x)   # GeoJSON (lon, lat) -> (lat, lon), comme les blocs
+        # v60 : communes précalculées (admin) -> toutes les communes, sans plafond, en une requête spatiale
+        final_cities_list, precomputed, scores_to_save = None, False, []
+        if _communes_ready(grid_meters):
+            if seg_lat:
+                _segs = (np.concatenate(seg_lat), np.concatenate(seg_lon), np.concatenate(seg_len))
+            else:
+                _segs = None
+            final_cities_list = _cities_precomputed(filtered_cell_acts, grid_meters, grid_size_deg, data["acces_profil"],
+                                                    _segs, lambda i: activity_cache[i]['dt'].strftime('%Y-%m-%d'))
+            precomputed = final_cities_list is not None
+        if final_cities_list is None:
+            # Ancienne méthode (précalcul pas encore fait) : communes trouvées par points de recherche, 1000 au plus
+            identified_cities = {}
+            visited = set(filtered_cell_acts.keys())
+            # Points de recherche : un VRAI bloc visité par case de ~1 km (le plus fréquenté), pas un point arrondi
+            # (un point arrondi pouvait tomber à côté d'une petite commune traversée sur son bord).
+            bucket = {}
+            for cell, acts_in in filtered_cell_acts.items():
+                k = (round(cell[0], 2), round(cell[1], 2))
+                w = len(acts_in)
+                if k not in bucket or w > bucket[k][1]: bucket[k] = (cell, w)
+            weight = defaultdict(int)
+            for cell, acts_in in filtered_cell_acts.items(): weight[(round(cell[0], 2), round(cell[1], 2))] += len(acts_in)
+            probe_list = [bucket[k][0] for k in sorted(bucket, key=weight.get, reverse=True)]
+            batch_size = 500
+            swap = lambda x, y, z=None: (y, x)   # GeoJSON (lon, lat) -> (lat, lon), comme les blocs
 
-        try:
-            with _engine().connect() as conn:
-                for i in range(0, len(probe_list), batch_size):
-                    batch = probe_list[i:i + batch_size]
-                    wkt_multipoint = "MULTIPOINT(" + ", ".join(f"{lon} {lat}" for lat, lon in batch) + ")"
-                    rows = conn.execute(text("""
-                        SELECT DISTINCT nom_commune, code_insee, ST_AsGeoJSON(geometry) AS outline
-                        FROM communes
-                        WHERE ST_Intersects(geometry, ST_GeomFromText(:wkt, 4326))
-                    """), {"wkt": wkt_multipoint})
-                    for row in rows:
-                        # Clé = code INSEE : des dizaines de communes portent le même nom en France
-                        key = row.code_insee or row.nom_commune
-                        if key in identified_cities: continue
-                        try:
-                            geom = shp_transform(swap, shp_shape(json.loads(row.outline))).buffer(0)
-                            if geom.is_empty: continue
-                            # Contour affiché : la plus grande partie de la commune
-                            parts = list(geom.geoms) if geom.geom_type == 'MultiPolygon' else [geom]
-                            main = max(parts, key=lambda g: g.area)
-                            identified_cities[key] = {
-                                "name": row.nom_commune, "code": row.code_insee, "dep": dep_of(row.code_insee),
-                                "geom": geom,
-                                "outline": [[round(y, 6), round(x, 6)] for y, x in main.exterior.coords],
-                            }
-                        except Exception as e:
-                            print(f"Erreur traitement commune {row.nom_commune}: {e}")
-                    if len(identified_cities) >= MAX_COMMUNES: break
-        except Exception as e:
-            print(f"Erreur Batch DB: {e}")
+            def _identify(probes):
+                """Communes contenant ces points (par paquets de 500). Renvoie le nombre de communes ajoutées."""
+                added = 0
+                with _engine().connect() as conn:
+                    for i in range(0, len(probes), batch_size):
+                        if len(identified_cities) >= MAX_COMMUNES: break
+                        batch = probes[i:i + batch_size]
+                        wkt_multipoint = "MULTIPOINT(" + ", ".join(f"{lon} {lat}" for lat, lon in batch) + ")"
+                        rows = conn.execute(text("""
+                            SELECT DISTINCT nom_commune, code_insee, ST_AsGeoJSON(geometry) AS outline
+                            FROM communes
+                            WHERE ST_Intersects(geometry, ST_GeomFromText(:wkt, 4326))
+                        """), {"wkt": wkt_multipoint})
+                        for row in rows:
+                            # Clé = code INSEE : des dizaines de communes portent le même nom en France
+                            key = row.code_insee or row.nom_commune
+                            if key in identified_cities: continue
+                            try:
+                                geom = shp_transform(swap, shp_shape(json.loads(row.outline))).buffer(0)
+                                if geom.is_empty: continue
+                                # Contour affiché : la plus grande partie de la commune
+                                parts = list(geom.geoms) if geom.geom_type == 'MultiPolygon' else [geom]
+                                main = max(parts, key=lambda g: g.area)
+                                identified_cities[key] = {
+                                    "name": row.nom_commune, "code": row.code_insee, "dep": dep_of(row.code_insee),
+                                    "geom": geom,
+                                    # Contour simplifié (~20 m) : 33 Ko par commune en pleine précision, 4 Ko ainsi
+                                    "outline": [[round(y, 5), round(x, 5)] for y, x in main.simplify(0.0002, preserve_topology=True).exterior.coords],
+                                    "cells": commune_cells(geom, grid_size_deg),
+                                }
+                                added += 1
+                            except Exception as e:
+                                print(f"Erreur traitement commune {row.nom_commune}: {e}")
+                return added
 
-        visited = set(filtered_cell_acts.keys())
-        profil = data["acces_profil"]   # à pied si toutes les sorties affichées le sont, vélo idem, sinon les deux
-        if seg_lat:
-            S_lat, S_lon = np.concatenate(seg_lat), np.concatenate(seg_lon)
-            S_len, S_act = np.concatenate(seg_len), np.concatenate(seg_act)
-        final_cities_list = []
-        scores_to_save = []   # classement désactivé (non conforme Strava) : rien n'est enregistré
-        for city_key, city in identified_cities.items():
-            city_name = city['name']
             try:
-                all_cells = commune_cells(city['geom'], grid_size_deg)
-                seen = all_cells & visited
-                if not seen: continue
-                acts = set()
-                for c in seen: acts |= filtered_cell_acts[c]
-                # Blocs sans aucun chemin à moins de 20 m : non comptés, sauf s'ils ont été visités
-                hors = acces.filtre_inaccessibles(acces.keys_of_cells(all_cells, grid_size_deg),
-                                                  city['dep'], grid_meters, profil)
-                if len(hors):
-                    hors = np.setdiff1d(hors, acces.keys_of_cells(seen, grid_size_deg))
-                total = max(len(seen), len(all_cells) - len(hors))
-                pct = round(min(100.0, len(seen) / max(1, total) * 100), 2)
-                # Distance parcourue DANS la commune : segments dont le milieu est à l'intérieur
-                km = 0.0
-                if seg_lat:
-                    g = city['geom']; a0, b0, a1, b1 = g.bounds
-                    box = (S_lat >= a0) & (S_lat <= a1) & (S_lon >= b0) & (S_lon <= b1)
-                    if box.any():
-                        inside = shapely.contains_xy(g, S_lat[box], S_lon[box])
-                        km = float(S_len[box][inside].sum()) / 1000
-                days = sorted(activity_cache[i]['dt'].strftime('%Y-%m-%d') for i in acts)
-                final_cities_list.append({
-                    "name": city_name, "code": city['code'], "dep": city['dep'],
-                    "outline": city['outline'],
-                    "stats": {"blocks": len(seen), "total_blocks": total, "inaccessible": int(len(hors)), "percent": pct, "activities": len(acts),
-                              "km": round(km, 1), "first": days[0] if days else None, "last": days[-1] if days else None},
-                })
+                _identify(probe_list)
+                # Passages suivants : blocs visités rattachés à aucune commune trouvée (petite commune traversée sur son bord,
+                # ou commune dont aucun point de recherche n'est tombé dedans). Au plus 3 passages ; les blocs hors de France
+                # (mer, étranger) ne trouvent pas de commune et arrêtent la boucle.
+                for _ in range(3):
+                    if len(identified_cities) >= MAX_COMMUNES: break
+                    covered = set()
+                    for c in identified_cities.values(): covered |= (c['cells'] & visited)
+                    rest = visited - covered
+                    if not rest: break
+                    thin = {}
+                    for cell in rest: thin.setdefault((round(cell[0] / 0.002), round(cell[1] / 0.002)), cell)
+                    if not _identify(sorted(thin.values(), key=lambda c: len(filtered_cell_acts[c]), reverse=True)): break
             except Exception as e:
-                print(f"Erreur calcul stats ville {city_name}: {e}")
+                print(f"Erreur Batch DB: {e}")
+
+            profil = data["acces_profil"]   # à pied si toutes les sorties affichées le sont, vélo idem, sinon les deux
+            if seg_lat:
+                S_lat, S_lon = np.concatenate(seg_lat), np.concatenate(seg_lon)
+                S_len, S_act = np.concatenate(seg_len), np.concatenate(seg_act)
+            final_cities_list = []
+            scores_to_save = []   # classement désactivé (non conforme Strava) : rien n'est enregistré
+            for city_key, city in identified_cities.items():
+                city_name = city['name']
+                try:
+                    all_cells = city['cells']
+                    seen = all_cells & visited
+                    if not seen: continue
+                    acts = set()
+                    for c in seen: acts |= filtered_cell_acts[c]
+                    # Blocs sans aucun chemin à moins de 20 m : non comptés, sauf s'ils ont été visités
+                    hors = acces.filtre_inaccessibles(acces.keys_of_cells(all_cells, grid_size_deg),
+                                                      city['dep'], grid_meters, profil)
+                    if len(hors):
+                        hors = np.setdiff1d(hors, acces.keys_of_cells(seen, grid_size_deg))
+                    total = max(len(seen), len(all_cells) - len(hors))
+                    pct = round(min(100.0, len(seen) / max(1, total) * 100), 2)
+                    # Distance parcourue DANS la commune : segments dont le milieu est à l'intérieur
+                    km = 0.0
+                    if seg_lat:
+                        g = city['geom']; a0, b0, a1, b1 = g.bounds
+                        box = (S_lat >= a0) & (S_lat <= a1) & (S_lon >= b0) & (S_lon <= b1)
+                        if box.any():
+                            inside = shapely.contains_xy(g, S_lat[box], S_lon[box])
+                            km = float(S_len[box][inside].sum()) / 1000
+                    days = sorted(activity_cache[i]['dt'].strftime('%Y-%m-%d') for i in acts)
+                    final_cities_list.append({
+                        "name": city_name, "code": city['code'], "dep": city['dep'],
+                        "outline": city['outline'],
+                        "stats": {"blocks": len(seen), "total_blocks": total, "inaccessible": int(len(hors)), "percent": pct, "activities": len(acts),
+                                  "km": round(km, 1), "first": days[0] if days else None, "last": days[-1] if days else None},
+                    })
+                except Exception as e:
+                    print(f"Erreur calcul stats ville {city_name}: {e}")
 
         # Homonymes (ex. plusieurs « Saint-Martin ») : on précise le département dans le nom affiché
         seen_names = defaultdict(int)
@@ -1679,6 +1756,10 @@ def _activities_data(sel_year, sel_sport, grid_meters):
         for c in final_cities_list:
             if seen_names[c['name']] > 1 and c['dep']: c['name'] = f"{c['name']} ({c['dep']})"
         data["top_municipalities"] = sorted(final_cities_list, key=lambda x: x['stats']['blocks'], reverse=True)
+        if precomputed: _outlines_for(data["top_municipalities"][:OUTLINES_SENT])
+        # Réponse légère (limite de 4,5 Mo de Vercel) : contours envoyés pour les 150 premières communes seulement,
+        # les autres sont chargés à la demande (/api/commune/<code>/contour) quand on les choisit
+        for c in data["top_municipalities"][OUTLINES_SENT:]: c["outline"] = None
         data["departements"] = departements_summary(final_cities_list)
         # Vue France : total de communes (donnée publique) et nombre de départements, pour « 87/34 935 » et « 6/101 »
         data["france"] = {"communes": sum(dep_totals().values()), "departements": len(DEPARTEMENTS),
@@ -1765,9 +1846,13 @@ def cleanup_users():
         except Exception:
             pass
 
+        _STORAGE['at'] = 0          # mesure fraîche : la purge applique le palier du jour
         _usage_purge()
         _daily_snapshot()
-        result = {"status": "Nettoyage terminé", "comptes_supprimes": revoked_count, "activites_expirees": expired}
+        stock = _storage_measure()
+        _storage_history_add(stock)
+        result = {"status": "Nettoyage terminé", "comptes_supprimes": revoked_count, "activites_expirees": expired,
+                  "stockage_pct": stock and stock['pct']}
         kv_set('last_cron', {**result, 'at': datetime.utcnow().isoformat() + 'Z'})
         return jsonify(result), 200
     except Exception as e:
@@ -1949,6 +2034,284 @@ def _daily_snapshot():
             # un recalcul partiel ne doit jamais écraser la valeur complète déjà relevée.
     except Exception as e:
         print(f"Relevé des nouveaux utilisateurs (migration 2026-10-30_utilisateurs_uniques.sql lancée ?) : {e}")
+
+# ------------------------------------------------------------
+# Stockage de la base (Supabase) : suivi et paliers de rotation
+# ------------------------------------------------------------
+DB_LIMIT_MB = float(os.getenv('SUPABASE_DB_LIMIT_MB', '500') or 500)   # offre gratuite Supabase : 500 Mo
+STORAGE_LEVELS = (70, 80, 90)   # alerte, puis rotation renforcée, puis pause de l'historique ancien
+_STORAGE = {'at': 0, 'level': 0, 'pct': 0.0}
+
+def _storage_measure():
+    """Taille de la base, détail des plus grosses tables. None si indisponible."""
+    if not DB_URL: return None
+    try:
+        with _engine().connect() as conn:
+            total = conn.execute(text("SELECT pg_database_size(current_database())")).scalar() or 0
+            tables = conn.execute(text("""
+                SELECT c.relname AS nom, pg_total_relation_size(c.oid) AS octets
+                FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public' AND c.relkind = 'r'
+                ORDER BY 2 DESC LIMIT 12""")).fetchall()
+    except Exception as e:
+        print(f"Stockage : {e}")
+        return None
+    mb = total / 1048576
+    pct = mb / DB_LIMIT_MB * 100 if DB_LIMIT_MB else 0
+    level = sum(1 for t in STORAGE_LEVELS if pct >= t)
+    _STORAGE.update(at=time.time(), level=level, pct=pct)
+    return {"mb": round(mb, 1), "limit_mb": DB_LIMIT_MB, "pct": round(pct, 1), "free_mb": round(max(0, DB_LIMIT_MB - mb), 1),
+            "level": level, "levels": STORAGE_LEVELS,
+            "tables": [{"name": t.nom, "mb": round(t.octets / 1048576, 2)} for t in tables]}
+
+def _storage_level():
+    """Palier de remplissage (0 à 3), relu au plus toutes les 10 minutes."""
+    if time.time() - _STORAGE['at'] > 600: _storage_measure()
+    return _STORAGE['level']
+
+def _storage_history_add(m):
+    """Cron quotidien : une mesure par jour, 60 jours gardés (app_kv)."""
+    if not m: return
+    try:
+        with _engine().connect() as conn:
+            hist = conn.execute(text("SELECT value FROM app_kv WHERE key = 'db_taille'")).scalar() or []
+        today = _today_paris().isoformat()
+        hist = [h for h in hist if h.get('d') != today] + [{"d": today, "mb": m['mb']}]
+        kv_set('db_taille', hist[-60:])
+    except Exception as e:
+        print(f"Stockage, historique : {e}")
+
+def _history_cap():
+    """Plafond d'historique selon le remplissage : 10 000 sorties, 5 000 au-delà de 80 %, lecture ancienne en pause au-delà de 90 %."""
+    lv = _storage_level()
+    return 0 if lv >= 3 else 5000 if lv == 2 else HISTORY_MAX_ACTIVITIES
+
+def _usage_raw_days():
+    lv = _storage_level()
+    return 7 if lv >= 3 else 30 if lv == 2 else USAGE_RAW_DAYS
+
+@app.route('/api/admin/stockage')
+def admin_stockage():
+    if not is_admin(): return jsonify({"error": "Introuvable"}), 404
+    m = _storage_measure()
+    if not m: return jsonify({"error": "Mesure indisponible"}), 500
+    try:
+        with _engine().connect() as conn:
+            m["history"] = conn.execute(text("SELECT value FROM app_kv WHERE key = 'db_taille'")).scalar() or []
+    except Exception:
+        m["history"] = []
+    m["rules"] = {"history_cap": _history_cap(), "raw_days": _usage_raw_days()}
+    return jsonify(m)
+
+# ------------------------------------------------------------
+# Communes précalculées : nombre de blocs et de blocs inaccessibles de chaque commune, une fois pour toutes.
+# Donnée publique (contours IGN + OpenStreetMap), sans aucune donnée Strava. Permet de traiter toutes les
+# communes d'un utilisateur, sans plafond, en une seule requête spatiale.
+# ------------------------------------------------------------
+PREP_BUDGET_S = 6.5          # durée d'un appel de préparation (limite Vercel : 10 s)
+PREP_FETCH = 25              # communes lues à la fois
+_PREP = {'at': 0, 'ready': {}}
+
+def _communes_ready(grid):
+    """Le précalcul est-il complet pour cette taille de blocs ? Relu au plus toutes les 10 minutes."""
+    if not DB_URL: return False
+    if time.time() - _PREP['at'] > 600:
+        _PREP['at'] = time.time()
+        try:
+            with _engine().connect() as conn:
+                v = conn.execute(text("SELECT value FROM app_kv WHERE key = 'communes_pretes'")).scalar() or {}
+            _PREP['ready'] = v if isinstance(v, dict) else {}
+        except Exception as e:
+            print(f"Communes précalculées : {e}")
+            _PREP['ready'] = {}
+    return bool(_PREP['ready'].get(str(grid)))
+
+def _prep_one(geom, code):
+    """Lignes de commune_blocs pour une commune : une par taille de blocs."""
+    dep = dep_of(code)
+    out = []
+    for grid in ALLOWED_GRID_SIZES:
+        dlat = grid / M_PER_DEG
+        keys = commune_keys(geom, dlat)
+        row = {"c": code, "g": grid, "n": int(len(keys))}
+        for p in ('pied', 'velo', 'tous'):
+            row[p] = int(len(acces.filtre_inaccessibles(keys, dep, grid, p))) if len(keys) else 0
+        out.append(row)
+    return out
+
+@app.route('/api/admin/communes', methods=['GET', 'POST'])
+def admin_communes():
+    """GET : avancement. POST : prépare des communes pendant ~6 s (reprend là où il s'était arrêté).
+    POST avec {"reset": true} : vide la table pour tout recalculer (après une mise à jour des chemins)."""
+    if not is_admin(): return jsonify({"error": "Introuvable"}), 404
+    if not DB_URL: return jsonify({"error": "Base indisponible"}), 503
+    if request.method == 'POST':
+        if not _csrf_ok(request.headers.get('X-CSRF')): abort(400)
+        t0 = time.time()
+        try:
+            if (request.get_json(silent=True) or {}).get('reset'):
+                with _engine().begin() as conn:
+                    conn.execute(text("TRUNCATE commune_blocs"))
+                kv_set('communes_pretes', {})
+                _PREP.update(at=0)
+            swap = lambda x, y, z=None: (y, x)
+            finished = False
+            while time.time() - t0 < PREP_BUDGET_S:
+                with _engine().connect() as conn:
+                    rows = conn.execute(text("""
+                        SELECT code_insee, ST_AsGeoJSON(geometry) AS g FROM communes
+                        WHERE code_insee IS NOT NULL AND code_insee > COALESCE((SELECT max(code_insee) FROM commune_blocs), '')
+                        ORDER BY code_insee LIMIT :n"""), {"n": PREP_FETCH}).fetchall()
+                if not rows:
+                    finished = True
+                    break
+                batch = []
+                for r in rows:
+                    try:
+                        geom = shp_transform(swap, shp_shape(json.loads(r.g))).buffer(0) if r.g else None
+                        if geom is None or geom.is_empty: raise ValueError("géométrie vide")
+                        batch.extend(_prep_one(geom, r.code_insee))
+                    except Exception as e:
+                        print(f"Précalcul {r.code_insee} : {e}")
+                        batch.extend({"c": r.code_insee, "g": g_, "n": 0, "pied": 0, "velo": 0, "tous": 0} for g_ in ALLOWED_GRID_SIZES)
+                with _engine().begin() as conn:
+                    conn.execute(text("""
+                        INSERT INTO commune_blocs (code_insee, grid, cells, inacc_pied, inacc_velo, inacc_tous)
+                        VALUES (:c, :g, :n, :pied, :velo, :tous)
+                        ON CONFLICT (code_insee, grid) DO UPDATE SET cells = EXCLUDED.cells, inacc_pied = EXCLUDED.inacc_pied,
+                          inacc_velo = EXCLUDED.inacc_velo, inacc_tous = EXCLUDED.inacc_tous, updated_at = NOW()"""), batch)
+            if finished:
+                kv_set('communes_pretes', {str(g_): True for g_ in ALLOWED_GRID_SIZES} | {"at": datetime.utcnow().isoformat() + 'Z'})
+                _PREP.update(at=0)
+        except Exception as e:
+            print(f"Précalcul des communes : {e}")
+            return jsonify({"error": "Préparation impossible. La migration 2026-11-21_stockage.sql est-elle faite ?"}), 500
+    try:
+        with _engine().connect() as conn:
+            total = conn.execute(text("SELECT count(*) FROM communes WHERE code_insee IS NOT NULL")).scalar() or 0
+            done = conn.execute(text("SELECT count(DISTINCT code_insee) FROM commune_blocs")).scalar() or 0
+            pretes = conn.execute(text("SELECT value FROM app_kv WHERE key = 'communes_pretes'")).scalar() or {}
+    except Exception:
+        return jsonify({"missing": True, "total": 0, "done": 0, "ready": False})
+    ready = all(pretes.get(str(g_)) for g_ in ALLOWED_GRID_SIZES) if isinstance(pretes, dict) else False
+    return jsonify({"total": int(total), "done": int(done), "ready": ready,
+                    "at": pretes.get('at') if isinstance(pretes, dict) else None})
+
+def _cities_precomputed(cell_acts, grid_meters, dlat, profil, segs, act_dates):
+    """Communes visitées, toutes, sans plafond. Chaque bloc visité est rattaché à la commune qui contient son
+    centre (même règle que commune_cells). Totaux de blocs lus dans commune_blocs. None en cas de souci
+    (on revient alors à l'ancienne méthode)."""
+    cells = list(cell_acts.keys())
+    keys = acces.keys_of_cells(cells, dlat)
+    owner = {}   # index du bloc -> code INSEE
+    # 1. Cases de ~1 km entièrement dans une commune : tous leurs blocs d'un coup
+    B = 0.01
+    bi = np.round(np.array([c[0] for c in cells]) / B).astype(np.int64)
+    bj = np.round(np.array([c[1] for c in cells]) / B).astype(np.int64)
+    buckets = defaultdict(list)
+    for n, k in enumerate(zip(bi.tolist(), bj.tolist())): buckets[k].append(n)
+    bk = list(buckets)
+    try:
+        with _engine().connect() as conn:
+            for s in range(0, len(bk), 5000):
+                part = bk[s:s + 5000]
+                rows = conn.execute(text("""
+                    SELECT p.n, c.code_insee FROM unnest(CAST(:bi AS bigint[]), CAST(:bj AS bigint[]), CAST(:n AS int[])) AS p(bi, bj, n)
+                    JOIN communes c ON ST_Contains(c.geometry, ST_MakeEnvelope((p.bj - 0.5) * :b, (p.bi - 0.5) * :b,
+                                                                                  (p.bj + 0.5) * :b, (p.bi + 0.5) * :b, 4326))
+                    WHERE c.code_insee IS NOT NULL"""),
+                    {"bi": [k[0] for k in part], "bj": [k[1] for k in part], "n": list(range(s, s + len(part))), "b": B})
+                for r in rows:
+                    for n in buckets[bk[r.n]]: owner[n] = r.code_insee
+            # 2. Les autres blocs, un par un (point = centre du bloc)
+            rest = [n for n in range(len(cells)) if n not in owner]
+            for s in range(0, len(rest), 20000):
+                part = rest[s:s + 20000]
+                rows = conn.execute(text("""
+                    SELECT p.n, min(c.code_insee) AS code FROM unnest(CAST(:la AS float8[]), CAST(:lo AS float8[]), CAST(:n AS int[])) AS p(la, lo, n)
+                    JOIN communes c ON ST_Intersects(c.geometry, ST_SetSRID(ST_MakePoint(p.lo, p.la), 4326))
+                    WHERE c.code_insee IS NOT NULL GROUP BY p.n"""),
+                    {"la": [cells[n][0] for n in part], "lo": [cells[n][1] for n in part], "n": part})
+                for r in rows: owner[r.n] = r.code
+            codes = sorted(set(owner.values()))
+            if not codes: return []
+            meta = {r.code_insee: r for r in conn.execute(text("""
+                SELECT c.code_insee, c.nom_commune, b.cells, b.inacc_pied, b.inacc_velo, b.inacc_tous
+                FROM communes c LEFT JOIN commune_blocs b ON b.code_insee = c.code_insee AND b.grid = :g
+                WHERE c.code_insee = ANY(:codes)"""), {"g": grid_meters, "codes": codes})}
+    except Exception as e:
+        print(f"Communes précalculées, rattachement : {e}")
+        return None
+
+    per = defaultdict(list)
+    for n, code in owner.items(): per[code].append(n)
+    # Distance dans la commune : segments dont le milieu tombe dans un bloc de la commune
+    km_of = defaultdict(float)
+    if segs is not None and len(keys):
+        S_lat, S_lon, S_len = segs
+        I = np.round(S_lat / dlat).astype(np.int64)
+        J = np.round(S_lon / acces.dl_of(I * dlat, dlat)).astype(np.int64)
+        sk = acces.ij_keys(I, J)
+        order = np.argsort(keys)
+        sorted_keys = keys[order]
+        pos = np.clip(np.searchsorted(sorted_keys, sk), 0, len(sorted_keys) - 1)
+        hit = sorted_keys[pos] == sk
+        code_of_cell = np.array([owner.get(n, '') for n in range(len(cells))], dtype=object)[order]
+        codes_hit = code_of_cell[pos[hit]]
+        for code, ln in zip(codes_hit.tolist(), S_len[hit].tolist()):
+            if code: km_of[code] += ln
+
+    out = []
+    for code, idx in per.items():
+        m = meta.get(code)
+        if m is None: continue
+        dep = dep_of(code)
+        seen_keys = keys[idx]
+        inacc_seen = int(len(acces.filtre_inaccessibles(seen_keys, dep, grid_meters, profil)))
+        if m.cells is None:
+            # Commune absente du précalcul (ajoutée depuis) : calcul direct depuis son contour
+            _, geom = _commune_geom(code)
+            if geom is None: continue
+            ck = commune_keys(geom, dlat)
+            n_cells, inacc = len(ck), int(len(acces.filtre_inaccessibles(ck, dep, grid_meters, profil)))
+        else:
+            n_cells, inacc = int(m.cells), int(getattr(m, f'inacc_{profil}') or 0)
+        hors = max(0, inacc - inacc_seen)
+        seen = len(idx)
+        total = max(seen, n_cells - hors)
+        acts = set()
+        for n in idx: acts |= cell_acts[cells[n]]
+        days = sorted(act_dates(i) for i in acts)
+        out.append({"name": m.nom_commune, "code": code, "dep": dep, "outline": None,
+                    "stats": {"blocks": seen, "total_blocks": total, "inaccessible": hors,
+                              "percent": round(min(100.0, seen / max(1, total) * 100), 2), "activities": len(acts),
+                              "km": round(km_of.get(code, 0.0) / 1000, 1),
+                              "first": days[0] if days else None, "last": days[-1] if days else None}})
+    return out
+
+def _outlines_for(cities):
+    """Contours simplifiés (~20 m) des communes données, lus en une requête : la plus grande partie de chacune."""
+    codes = [c['code'] for c in cities if c.get('code')]
+    if not codes: return
+    try:
+        with _engine().connect() as conn:
+            rows = conn.execute(text("""SELECT code_insee, ST_AsGeoJSON(ST_SimplifyPreserveTopology(geometry, 0.0002)) AS g
+                                        FROM communes WHERE code_insee = ANY(:codes)"""), {"codes": codes}).fetchall()
+    except Exception as e:
+        print(f"Contours : {e}")
+        return
+    by = {}
+    swap = lambda x, y, z=None: (y, x)
+    for r in rows:
+        try:
+            geom = shp_transform(swap, shp_shape(json.loads(r.g))).buffer(0)
+            parts = list(geom.geoms) if geom.geom_type == 'MultiPolygon' else [geom]
+            main = max(parts, key=lambda g_: g_.area)
+            by[r.code_insee] = [[round(y, 5), round(x, 5)] for y, x in main.exterior.coords]
+        except Exception:
+            pass
+    for c in cities:
+        if c.get('code') in by: c['outline'] = by[c['code']]
 
 @app.route('/admin')
 def admin_page():
@@ -2350,6 +2713,10 @@ def api_annee():
     st = annee_state()
     if not st: return jsonify({"error": "Introuvable"}), 404
     activities = get_strava_activities_cached()
+    # Historique ancien encore en cours de lecture : les blocs des années passées manquent, le bilan compterait
+    # comme « nouveaux » des blocs déjà visités. La page attend la fin du chargement (Unlock.history).
+    if _hist_pending():
+        return jsonify({"history_pending": True, "year": st['year']})
     as_of = _today_paris()
     key = f"annee_{st['year']}_{as_of}_{_data_version(activities)}"
     cache = _result_cache(_user_key())
@@ -2702,7 +3069,8 @@ def compute_export():
     if usage_rows:
         files['mon_usage.csv'] = _csv(usage_rows, ['Jour', 'Sessions', 'Temps actif (minutes)', 'Pages vues', 'Actions du jour'])
 
-    files['lisez-moi.txt'] = EXPORT_LISEZ_MOI.format(date=today.strftime('%d/%m/%Y'), pct=EXPORT_MIN_PCT, maxc=MAX_COMMUNES)
+    files['lisez-moi.txt'] = EXPORT_LISEZ_MOI.format(date=today.strftime('%d/%m/%Y'), pct=EXPORT_MIN_PCT,
+                                                        maxc='' if _communes_ready(250) else f'\n  ({MAX_COMMUNES} communes au plus)')
     return files
 
 EXPORT_LISEZ_MOI = """Unlock · vos chiffres au {date}
@@ -2718,8 +3086,7 @@ LibreOffice ou Numbers. Blocs de 250 m, comme la carte par défaut.
 À la date du téléchargement
 - mon_compte.csv : ce qu'Unlock enregistre sur vous (droit d'accès RGPD).
 - mon_usage.csv : votre utilisation de l'appli jour par jour (mesure d'usage, si elle est activée).
-- communes.csv : chaque commune visitée, % exploré, blocs, km dans la commune, première et dernière sortie
-  ({maxc} communes au plus).
+- communes.csv : chaque commune visitée, % exploré, blocs, km dans la commune, première et dernière sortie{maxc}.
 - departements.csv : part des communes visitées par département.
 - lieux.csv : lieux débloqués (monuments, points de vue...), avec la date de déblocage.
 - sports.csv : sorties, km, blocs parcourus et communes visitées par sport.
@@ -3235,7 +3602,7 @@ def _usage_purge():
     """Cron quotidien : événements bruts > 90 jours, le reste > 25 mois."""
     try:
         with _engine().begin() as conn:
-            conn.execute(text("DELETE FROM usage_events WHERE ts < NOW() - make_interval(days => :d)"), {"d": USAGE_RAW_DAYS})
+            conn.execute(text("DELETE FROM usage_events WHERE ts < NOW() - make_interval(days => :d)"), {"d": _usage_raw_days()})
             conn.execute(text("DELETE FROM usage_sessions WHERE debut < NOW() - make_interval(days => :d)"), {"d": USAGE_KEEP_DAYS})
             conn.execute(text("DELETE FROM usage_jours WHERE jour < CURRENT_DATE - :d"), {"d": USAGE_KEEP_DAYS})
             old = "SELECT athlete_id FROM usage_profils WHERE athlete_id < 0 AND fin < NOW() - make_interval(days => :d)"

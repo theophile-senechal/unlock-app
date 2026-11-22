@@ -26,6 +26,20 @@
   .callout__i { width: 18px; height: 18px; flex: none; margin-top: 1px; color: var(--muted); }
   .callout--warn .callout__i { color: #B26A00; } .callout--bad .callout__i { color: var(--danger); }
   .callout--warn { background: #FDF3E6; } .callout--bad { background: #FDECEA; }
+  /* Stockage de la base */
+  .dbbar { position: relative; height: 14px; border-radius: 99px; background: var(--line); margin-top: 16px; }
+  .dbbar__fill { position: absolute; inset: 0 auto 0 0; border-radius: 99px; background: #9E2A3F; transition: width .6s var(--ease); }
+  .dbbar__fill.is-warn { background: #C27A12; } .dbbar__fill.is-bad { background: var(--danger); }
+  .dbbar__tick { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--surface); border-radius: 2px; }
+  .dbbar__ticks { position: relative; height: 16px; margin-top: 4px; font-size: var(--fs-xs); color: var(--muted); }
+  .dbbar__ticks span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+  .dbt { margin-top: 14px; display: grid; gap: 6px; }
+  .dbt__row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; font-size: var(--fs-sm); color: var(--ink-2); }
+  .dbt__row b { color: var(--ink); font-weight: 650; font-variant-numeric: tabular-nums; }
+  .dbt__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dbt__bar { grid-column: 1 / -1; height: 5px; border-radius: 99px; background: var(--line); overflow: hidden; }
+  .pr-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+  .dbt__bar i { display: block; height: 100%; background: #E5BDC5; border-radius: 99px; }
 
   .kpis5 { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   @media (min-width: 1024px) { .kpis5 { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; } }
@@ -128,6 +142,32 @@
             </div>
           </div>
           <div class="cap__side" id="cap-side"></div>
+        </section>
+
+        <!-- Stockage de la base -->
+        <section class="surface cap" aria-labelledby="db-t" id="db-card" hidden>
+          <div>
+            <h2 class="cap__label" id="db-t">Base de données Supabase</h2>
+            <div class="cap__big"><span id="db-used">–</span> <small>/ <span id="db-limit">500</span> Mo</small></div>
+            <div class="dbbar" role="img" id="db-bar" aria-label="Remplissage de la base"><span class="dbbar__fill" id="db-fill"></span></div>
+            <div class="dbbar__ticks" id="db-ticks" aria-hidden="true"></div>
+            <div class="dbt" id="db-tables"></div>
+          </div>
+          <div class="cap__side" id="db-side"></div>
+        </section>
+
+        <!-- Communes précalculées -->
+        <section class="surface cap" aria-labelledby="pr-t" id="pr-card" hidden>
+          <div>
+            <h2 class="cap__label" id="pr-t">Communes précalculées</h2>
+            <div class="cap__big"><span id="pr-done">–</span> <small>/ <span id="pr-total">–</span> communes</small></div>
+            <div class="dbbar" role="progressbar" id="pr-bar" aria-valuemin="0" aria-valuemax="100" aria-label="Avancement du précalcul"><span class="dbbar__fill" id="pr-fill"></span></div>
+            <div class="pr-actions">
+              <button type="button" class="btn btn--primary btn--sm" id="pr-go">Préparer les communes</button>
+              <button type="button" class="btn btn--outline btn--sm" id="pr-reset" hidden>Tout recalculer</button>
+            </div>
+          </div>
+          <div class="cap__side" id="pr-side"></div>
         </section>
 
         <!-- KPI -->
@@ -238,11 +278,96 @@
   };
   function draw(id, cfg) { if (charts[id]) charts[id].destroy(); charts[id] = new Chart($(id), cfg); }
 
+  /* Stockage de la base : remplissage, plus grosses tables, paliers de rotation */
+  const TABLE_NOMS = { activities: 'Sorties en cache', communes: 'Contours des communes', usage_events: 'Mesure d\u2019usage (brut)',
+    usage_sessions: 'Mesure d\u2019usage (sessions)', usage_jours: 'Mesure d\u2019usage (jours)', usage_profils: 'Mesure d\u2019usage (profils)',
+    usage_premieres: 'Mesure d\u2019usage (premières fois)', app_kv: 'Réglages et contours de France', commune_blocs: 'Communes précalculées',
+    strava_users: 'Comptes', devine_parties: 'Devine la commune', app_events: 'Journal', app_daily_stats: 'Courbes du tableau de bord', spatial_ref_sys: 'PostGIS (système)' };
+  function renderDb(d) {
+    $('db-card').hidden = false;
+    const pct = d.pct, [a, b, c] = d.levels;
+    $('db-used').textContent = fmt(d.mb, d.mb < 10 ? 1 : 0); $('db-limit').textContent = fmt(d.limit_mb);
+    const fill = $('db-fill'); fill.style.width = Math.min(100, Math.max(1, pct)) + '%';
+    fill.className = 'dbbar__fill' + (pct >= b ? ' is-bad' : pct >= a ? ' is-warn' : '');
+    $('db-bar').setAttribute('aria-label', `${fmt(d.mb)} Mo utilisés sur ${fmt(d.limit_mb)} Mo, ${fmt(pct, 1)} %`);
+    $('db-bar').querySelectorAll('.dbbar__tick').forEach((t) => t.remove());
+    [a, b, c].forEach((t) => { const k = document.createElement('i'); k.className = 'dbbar__tick'; k.style.left = t + '%'; $('db-bar').appendChild(k); });
+    $('db-ticks').innerHTML = [a, b, c].map((t, i) => `<span style="left:${t}%">${t}${i === 2 ? '\u00a0%' : ''}</span>`).join('');
+    const top = d.tables.slice(0, 6), max = Math.max(...top.map((t) => t.mb), 0.01);
+    $('db-tables').innerHTML = top.map((t) => `<div class="dbt__row"><span class="dbt__name" title="${Unlock.esc(t.name)}">${Unlock.esc(TABLE_NOMS[t.name] || t.name)}</span><b>${fmt(t.mb, t.mb < 10 ? 1 : 0)} Mo</b><span class="dbt__bar"><i style="width:${(t.mb / max * 100).toFixed(1)}%"></i></span></div>`).join('');
+    const side = [];
+    const lv = d.level;
+    const msg = lv >= 3 ? `<b>${fmt(pct, 1)}\u00a0% utilisés.</b> Base presque pleine : l'historique ancien est en pause (2 000 sorties récentes par personne) et les événements bruts ne sont gardés que 7 jours.`
+      : lv === 2 ? `<b>${fmt(pct, 1)}\u00a0% utilisés.</b> Rotation renforcée : historique limité à 5 000 sorties par personne, événements bruts gardés 30 jours.`
+      : lv === 1 ? `<b>${fmt(pct, 1)}\u00a0% utilisés.</b> Rien n'est encore limité. Au-delà de ${b}\u00a0%, la rotation se renforce automatiquement.`
+      : `<b>${fmt(pct, 1)}\u00a0% utilisés, ${fmt(d.free_mb)} Mo libres.</b> Tout fonctionne normalement.`;
+    side.push(`<div class="callout${lv >= 2 ? ' callout--bad' : lv === 1 ? ' callout--warn' : ''}">${Unlock.icon(lv ? 'alert' : 'check-circle', 'i callout__i')}<span>${msg}</span></div>`);
+    const h = (d.history || []).filter((x) => x && x.mb != null);
+    if (h.length >= 7) {
+      const first = h[Math.max(0, h.length - 30)], last = h[h.length - 1];
+      const days = Math.max(1, (new Date(last.d) - new Date(first.d)) / 864e5), perDay = (last.mb - first.mb) / days;
+      side.push(perDay > 0.05
+        ? `<div class="callout">${Unlock.icon('trend', 'i callout__i')}<span>La base grossit d'environ <b>${fmt(perDay, 1)} Mo par jour</b>. Au palier de ${b}\u00a0% dans <b>~${fmt(Math.max(0, (d.limit_mb * b / 100 - last.mb) / perDay))} jours</b> à ce rythme.</span></div>`
+        : `<div class="callout">${Unlock.icon('scale', 'i callout__i')}<span>Taille stable sur ${fmt(days)} jours : la rotation compense les ajouts.</span></div>`);
+    } else side.push(`<div class="callout">${Unlock.icon('clock', 'i callout__i')}<span>La tendance s'affichera après une semaine de mesures (une par jour, au nettoyage).</span></div>`);
+    side.push(`<div class="callout">${Unlock.icon('broom', 'i callout__i')}<span>Rotation automatique. Sorties en cache 47\u00a0h au plus, historique plafonné à <b>${fmt(d.rules.history_cap || 2000)}</b> sorties par personne, événements bruts gardés <b>${d.rules.raw_days} jours</b>.</span></div>`);
+    $('db-side').innerHTML = side.join('');
+  }
+
+  /* Communes précalculées : une fois pour toutes, par appels de ~6 s jusqu'à la fin */
+  let prRunning = false, prLast = null;
+  function renderPrep(p) {
+    prLast = p;
+    $('pr-card').hidden = false;
+    const pct = p.total ? Math.min(100, p.done / p.total * 100) : 0;
+    $('pr-done').textContent = fmt(p.done); $('pr-total').textContent = p.total ? fmt(p.total) : '–';
+    $('pr-fill').style.width = Math.max(p.done ? 1 : 0, pct) + '%';
+    $('pr-bar').setAttribute('aria-valuenow', Math.round(pct));
+    const go = $('pr-go');
+    go.hidden = !!p.ready && !prRunning; go.disabled = prRunning || !!p.missing;
+    go.textContent = prRunning ? `Préparation… ${fmt(pct, pct < 10 ? 1 : 0)}\u00a0%` : p.done ? 'Reprendre la préparation' : 'Préparer les communes';
+    $('pr-reset').hidden = !p.ready || prRunning;
+    const msg = p.missing ? `<div class="callout callout--warn">${Unlock.icon('alert', 'i callout__i')}<span>Table absente. Lance d'abord <b>migrations/2026-11-21_stockage.sql</b> dans Supabase.</span></div>`
+      : p.ready ? `<div class="callout">${Unlock.icon('check-circle', 'i callout__i')}<span><b>Prêt.</b> Toutes les communes visitées sont analysées, sans plafond, avec la distance parcourue dans chacune.${p.at ? ' Calculé le ' + d(p.at).toLocaleDateString('fr-FR') + '.' : ''}</span></div>`
+      : `<div class="callout callout--warn">${Unlock.icon('clock', 'i callout__i')}<span><b>Pas encore prêt.</b> En attendant, l'app analyse au plus 1 000 communes par personne. Garde la page ouverte pendant la préparation. Elle reprend là où elle s'est arrêtée.</span></div>`;
+    $('pr-side').innerHTML = msg + `<div class="callout">${Unlock.icon('scale', 'i callout__i')}<span>Donnée publique (contours et chemins OpenStreetMap), aucune donnée Strava. À relancer avec « Tout recalculer » après une mise à jour des chemins.</span></div>`;
+  }
+  async function runPrep(reset) {
+    if (prRunning) return;
+    prRunning = true;
+    if (prLast) renderPrep(reset ? { ...prLast, done: 0, ready: false } : prLast);
+    let p = null, fails = 0, body = JSON.stringify(reset ? { reset: true } : {});
+    try {
+      while (true) {
+        try {
+          const r = await fetch('/api/admin/communes', { method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF': (window.UNLOCK_CONFIG || {}).csrf || '' }, body });
+          if (!r.ok) throw new Error(r.status);
+          p = await r.json(); fails = 0; body = '{}';
+          renderPrep(p);
+          if (p.ready) break;
+        } catch (e) {
+          if (++fails >= 3) { Unlock.toast('Préparation interrompue. Relance-la pour reprendre.', 'alert'); break; }
+          await new Promise((res) => setTimeout(res, 2000));
+        }
+      }
+    } finally {
+      prRunning = false;
+      if (p) renderPrep(p);
+      if (p && p.ready) Unlock.toast('Communes prêtes.', 'check-circle');
+    }
+  }
+  $('pr-go').addEventListener('click', () => runPrep(false));
+  $('pr-reset').addEventListener('click', () => runPrep(true));
+
   async function load() {
     if (first) Unlock.loader.show(['Chargement du tableau de bord…']); else Unlock.busy.on('Actualisation du tableau de bord');
     try {
-      const s = await Unlock.getJSON('/api/admin/stats');
+      const [s, db, pr] = await Promise.all([Unlock.getJSON('/api/admin/stats'), Unlock.getJSON('/api/admin/stockage').catch(() => null),
+        Unlock.getJSON('/api/admin/communes').catch(() => null)]);
       render(s);
+      if (db) renderDb(db);
+      if (pr && !prRunning) renderPrep(pr);
       $('updated').textContent = 'Actualisé à ' + new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
     } catch (e) { Unlock.toast('Impossible de charger le tableau de bord.', 'alert'); }
     finally { if (first) { Unlock.loader.hide(); first = false; } Unlock.busy.off(); }

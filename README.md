@@ -43,6 +43,8 @@ Les anciens fichiers HTML à la racine (versions plus récentes que celles de `t
 
 Voir `.env.example`. Nouvelles : `SITE_OWNER`, `ENABLE_LEADERBOARD` (false par défaut).
 
+`SUPABASE_DB_LIMIT_MB` (facultatif, 500 par défaut) : taille de la base permise par l'offre Supabase, pour le suivi du stockage dans `/admin`. À passer à 8000 avec l'offre Pro.
+
 `SECRET_KEY` est obligatoire en ligne : sur Vercel, l'appli refuse de démarrer si elle manque, fait moins de 16 caractères ou vaut la clé de développement. `CRON_SECRET` doit être défini, sinon le nettoyage quotidien répond 401.
 
 ## Conformité Strava (API Policy du 1er juin 2026)
@@ -68,8 +70,10 @@ Dans Supabase (SQL Editor), **avant** de déployer :
 - si `tout_en_un.sql` a déjà été lancé avant le tableau de bord : `migrations/2026-10-29_admin.sql`.
 - « Devine la commune » : `migrations/2026-11-06_devine.sql` (une table, sans risque, relançable).
 - Mesure d'usage : `migrations/2026-11-14_usage.sql` (cinq tables `usage_*`, sans risque, relançable). Sans elle, rien n'est enregistré et l'appli marche normalement.
+- Historique long : `migrations/2026-11-19_historique.sql` (une colonne, relançable).
+- Stockage et communes précalculées : `migrations/2026-11-21_stockage.sql` (compression lz4 des tracés, table `commune_blocs`, un index ; relançable). Ensuite, dans `/admin`, bouton « Préparer les communes » (page ouverte jusqu'à la fin, elle reprend si on la ferme).
 
-Tables utilisées : `strava_users`, `activities` (cache 47 h), `communes`, `app_events`, `app_daily_stats`, `app_kv`, `devine_parties`.
+Tables utilisées : `strava_users`, `activities` (cache 47 h), `communes`, `commune_blocs` (donnée publique précalculée), `app_events`, `app_daily_stats`, `app_kv`, `devine_parties`, `usage_*`.
 
 ## Prochaines étapes
 
@@ -87,6 +91,16 @@ Tables utilisées : `strava_users`, `activities` (cache 47 h), `communes`, `app_
 3. **Lieux à collectionner** : châteaux et monuments « débloqués » quand une trace passe à proximité. Source : base Mérimée (data.culture.gouv.fr) et/ou OpenStreetMap. Recalcul à la volée, sans stockage durable (Strava §5.7 / §6.2).
 
 ### Fait récemment
+- **Stockage et communes sans plafond (v60)** :
+  - Tracés allégés à l'enregistrement : simplifiés à 5 m près au lieu de ~1 m (`POLY_SIMPLIFY_M`), environ 80 % de place en moins, moins de 1 % des blocs de 100 m changent (autant gagnés que perdus). Colonne `polyline` compressée en lz4.
+  - Suivi du stockage dans `/admin` : Mo utilisés sur la limite (`SUPABASE_DB_LIMIT_MB`), plus grosses tables, tendance (une mesure par jour au nettoyage, 60 jours gardés dans `app_kv` `db_taille`).
+  - Rotation automatique par paliers : à 70 % une alerte ; à 80 % historique limité à 5 000 sorties par personne et événements bruts d'usage gardés 30 jours ; à 90 % lecture de l'historique ancien en pause et événements bruts gardés 7 jours.
+  - Communes précalculées (`commune_blocs`, bouton dans `/admin`) : nombre de blocs et de blocs sans chemin de chaque commune, pour les deux tailles de blocs. Chaque bloc visité est rattaché à sa commune en une requête spatiale (cases de ~1 km entièrement dans une commune d'abord, puis bloc par bloc) : toutes les communes visitées sont analysées, sans plafond (avant : 1 000 au plus). Distance par commune calculée à partir des blocs. Contours des 150 premières lus simplifiés directement en base. Tant que le précalcul n'est pas fini, l'ancienne méthode reste utilisée. Résultats identiques à l'ancienne méthode sur le jeu de test (2 écarts minimes sur 46 communes : un bloc en bordure, 0,4 km).
+- **Revue de bugs (v59.2)** :
+  - Réponse de la carte trop lourde : chaque commune envoyait son contour en pleine précision (~33 Ko, 1 Mo pour 21 communes, plus de 10 Mo pour 300, au-delà de la limite de 4,5 Mo de Vercel). Contours simplifiés à ~20 m et envoyés pour les 150 premières communes seulement (`OUTLINES_SENT`) ; les autres sont chargés à la demande (`Unlock.ensureOutline`, carte, story, timelapse).
+  - Bilan de l'année : si l'historique ancien est encore en cours de chargement, `/api/annee` répond `history_pending` et la page attend la fin (sinon des blocs déjà visités les années passées comptaient comme nouveaux).
+  - Compte sans sortie GPS : la story ne propose plus d'enregistrer une image vide et le timelapse désactive la lecture, avec un message dans les deux cas.
+- **Communes manquantes (v59.1)** : des communes traversées (souvent à vélo, une seule fois) manquaient dans la vue Communes alors que leurs blocs apparaissaient. Deux causes corrigées : plafond relevé de 300 à 1 000 communes analysées (les moins fréquentées étaient écartées en premier), et recherche des communes à partir de vrais blocs visités au lieu de points arrondis à ~1 km, avec jusqu'à 3 passages pour rattacher les blocs visités encore sans commune. Test sur 60 petites communes du Morbihan traversées sur leur bord : 58 trouvées au lieu de 45 (les 2 autres n'ont aucun bloc dont le centre est dans la commune).
 - **Bilan de l'année, France et partage (v59)** :
   - Deux écrans après « Vos départements » : « Votre France en 2026 » (carte des départements parcourus dans l'année, nouveaux cerclés de blanc, nombre de départements et « dont N nouveaux ») et « Votre part de la France » (% des communes de France explorées, « 87 communes explorées sur les 34 935 de France », communes découvertes dans l'année). Données dans `/api/annee` → `france` ; contours de `/api/france/geo`.
   - Chaque écran (sauf le dernier, qui a sa story) se partage : bouton en haut à droite, image 1080 × 1920 avec « Mon année 2026 » en haut et « unlock · unlock-app.fr » en bas, écran agrandi jusqu'à 1,3 fois (textes repliés avant l'agrandissement). Partage du téléphone ou téléchargement sur ordinateur ; si le navigateur refuse le partage (délai), une fenêtre le repropose d'un toucher. Fichiers `unlock-annee-2026-<écran>.png`, mesure `annee_partage` et `annee_telecharge` avec le nom de l'écran.

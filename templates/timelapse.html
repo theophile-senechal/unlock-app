@@ -150,14 +150,14 @@
       // À l'arrivée : animation centrée sur la commune la plus explorée (comme la carte)
       if (first && !outline) {
         const best = [...(data.top_municipalities || [])].sort((a, b) => b.stats.percent - a.stats.percent || b.stats.blocks - a.stats.blocks)[0];
-        if (best && best.outline) {
+        if (best && await Unlock.ensureOutline(best)) {
           setCity(best);
           Unlock.toast(`${best.name}, votre commune la plus explorée. Touchez × pour voir toutes vos communes.`, 'pin');
         }
       } else if (outline && cityName) {
         // nouvelle taille de blocs : on garde la même commune
         const same = (data.top_municipalities || []).find((x) => x.name === cityName);
-        if (same && same.outline) setCity(same); else setCity(null);
+        if (same && await Unlock.ensureOutline(same)) setCity(same); else setCity(null);
       }
       build();
     } catch (e) { if (e.message !== 'auth') Unlock.toast('Impossible de charger votre historique.'); }
@@ -176,6 +176,9 @@
         { stroke: false, fillColor: BRAND, fillOpacity: .85, interactive: false }));
     }
     let total = 0; cum = byMonth.map((arr) => (total += arr.length));
+    // Aucun bloc (pas encore de sortie GPS) : rien à animer
+    $('play').disabled = !months.length;
+    if (!months.length && !outline) Unlock.toast('Aucune sortie GPS pour l\u2019instant. Le timelapse se remplira après votre première sortie.', 'map', 6000);
     const s = $('slider'); s.max = Math.max(0, months.length - 1);
     $('first-month').textContent = months.length ? monthText(months[0]) : '';
     $('last-month').textContent = months.length ? monthText(months[months.length - 1]) : '';
@@ -236,9 +239,10 @@
     } else { $('city-input').value = ''; $('city-input').title = ''; }
     $('city-clear').hidden = !outline;
   }
-  $('city-input').addEventListener('change', (e) => {
+  $('city-input').addEventListener('change', async (e) => {
     const v = e.target.value.trim().toLowerCase();
     const c = v && (data.top_municipalities || []).find((x) => x.name.toLowerCase() === v) || v && (data.top_municipalities || []).find((x) => x.name.toLowerCase().includes(v));
+    if (c && !c.outline) await Unlock.ensureOutline(c);
     if (v && !(c && c.outline)) { Unlock.toast(`Aucune commune « ${e.target.value} » dans vos blocs.`); setCity(outline ? (data.top_municipalities || []).find((x) => x.name === cityName) : null); return; }
     if (c) Unlock.track('timelapse_commune');
     setCity(c || null);

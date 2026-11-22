@@ -515,6 +515,9 @@
     const city = (data.top_municipalities || []).find((c) => c.name === selectedCity);
     if (mode === 'route' && city && city.outline) {
       L.polygon(city.outline, { color: '#4A0412', weight: 2, dashArray: '6 6', fill: false, interactive: false }).addTo(cityLayer);
+    } else if (mode === 'route' && city && !city.outline) {
+      ensureOutline(city).then((ok) => { if (ok && mode === 'route' && selectedCity === city.name)
+        L.polygon(city.outline, { color: '#4A0412', weight: 2, dashArray: '6 6', fill: false, interactive: false }).addTo(cityLayer); });
     }
     if (focusCity && city && city.outline) {
       map.fitBounds(L.polygon(city.outline).getBounds(), fitPadding());
@@ -537,6 +540,9 @@
     renderTop();
   }
 
+  /* Contour d'une commune hors des 150 premières : chargé à la demande (Unlock.ensureOutline) */
+  const ensureOutline = (city) => Unlock.ensureOutline(city);
+
   function showCity(city, fit) {
     cityLayer.clearLayers();
     $('city-card').hidden = !city;
@@ -556,6 +562,12 @@
     if (city.outline) {
       const poly = L.polygon(city.outline, { color: '#4A0412', weight: 2.5, dashArray: '6 6', fillOpacity: 0.04, interactive: false }).addTo(cityLayer);
       if (fit) map.fitBounds(poly.getBounds(), fitPadding());
+    } else {
+      ensureOutline(city).then((ok) => {
+        if (!ok || selectedCity !== city.name || mode !== 'grid') return;
+        const poly = L.polygon(city.outline, { color: '#4A0412', weight: 2.5, dashArray: '6 6', fillOpacity: 0.04, interactive: false }).addTo(cityLayer);
+        if (fit) map.fitBounds(poly.getBounds(), fitPadding());
+      });
     }
     document.querySelectorAll('.rank__item').forEach((b) => b.setAttribute('aria-current', String(b.dataset.city === city.name)));
   }

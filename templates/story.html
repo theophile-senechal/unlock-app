@@ -419,6 +419,10 @@
       else setCity(cur, false);
       $('city-input').placeholder = cities.length ? `Rechercher parmi ${cities.length} commune${cities.length > 1 ? 's' : ''}` : 'Aucune commune disponible';
       fillDeps();
+      // Aucune sortie GPS : rien à mettre dans la story, on le dit et on n'enregistre pas une image vide
+      const vide = !cities.length;
+      document.querySelectorAll('[data-download], [data-share]').forEach((b) => { b.disabled = vide; });
+      if (vide && sport === 'all') Unlock.toast('Aucune sortie GPS pour l\u2019instant. Votre story se remplira après votre première sortie.', 'map', 6000);
       draw(true);
     } catch (e) { if (e.message !== 'auth') Unlock.toast('Impossible de charger vos communes.'); }
     finally { if (first) { Unlock.loader.hide(); first = false; } stageBusy(false); }
@@ -473,7 +477,10 @@
     $('sc-pct').textContent = Unlock.fmt(city.stats.percent, city.stats.percent < 10 ? 1 : 0) + '\u00a0%';
     $('sc-blocks').textContent = Unlock.fmt(city.stats.blocks);
     const g = +$('grid-select').value; $('sc-grid').textContent = `de ${g} m × ${g} m`;
-    if (!city.outline) return;
+    if (!city.outline) {   // commune hors des 150 premières : contour chargé à la demande, puis on redessine
+      Unlock.ensureOutline(city).then((ok) => { if (ok && kind === 'commune' && $('city-select').value === city.name) draw(center); });
+      return;
+    }
     const poly = L.polygon(city.outline, { color: dark, weight: 4, fill: false, opacity: 1, interactive: false }).addTo(borderLayer);
     const size = data.grid_size_used;
     const cells = (data.grid_cells || []).filter((c) => inside([c[0], c[1]], city.outline));

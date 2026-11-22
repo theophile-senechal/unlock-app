@@ -64,6 +64,22 @@
     return res.json();
   };
 
+  /* ---------------- Contour d'une commune à la demande ----------------
+     La carte n'envoie les contours que des 150 premières communes (réponse légère). Pour les autres, on charge
+     le contour public (/api/commune/<code>/contour, mis en cache) et on garde sa plus grande partie, comme le serveur. */
+  const outlineReq = {};
+  const ringArea = (r) => { let a = 0; for (let i = 0, j = r.length - 1; i < r.length; j = i++) a += (r[j][1] + r[i][1]) * (r[j][0] - r[i][0]); return Math.abs(a); };
+  U.ensureOutline = function (city) {
+    if (!city) return Promise.resolve(false);
+    if (city.outline) return Promise.resolve(true);
+    if (!city.code) return Promise.resolve(false);
+    if (!outlineReq[city.code]) outlineReq[city.code] = U.getJSON(`/api/commune/${encodeURIComponent(city.code)}/contour`)
+      .then((r) => { const polys = (r && r.shape) || []; if (!polys.length) return null;
+        return polys.map((p) => p[0]).filter(Boolean).sort((a, b) => ringArea(b) - ringArea(a))[0] || null; })
+      .catch(() => null);
+    return outlineReq[city.code].then((ring) => { if (ring) city.outline = ring; return !!ring; });
+  };
+
   /* ---------------- Historique ancien, lu par morceaux ----------------
      La carte s'affiche avec les 2 000 activités les plus récentes. Le reste arrive ensuite, quelques secondes
      par morceau, tant que le quota Strava le permet (sinon, reprise à la page suivante).

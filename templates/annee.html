@@ -674,8 +674,20 @@
   Unlock.loader.show(['Calcul de votre année…', 'Vos communes de l\'année…', 'Presque prêt…']);
   // Contours de la France (publics, en cache) en parallèle du calcul de l'année ; sans eux, l'écran France n'a pas de carte
   const frP = fetch('/api/france/geo?v=1').then((r) => (r.ok ? r.json() : null)).catch(() => null);
-  fetch('/api/annee').then((r) => { if (r.status === 401) { location.href = '/login?error=expired'; throw new Error('401'); } if (!r.ok) throw new Error(r.status); return r.json(); })
+  // Historique ancien en cours de chargement : on attend qu'il soit complet (sinon de vieux blocs compteraient comme nouveaux)
+  const getAnnee = () => fetch('/api/annee').then((r) => { if (r.status === 401) { location.href = '/login?error=expired'; throw new Error('401'); } if (!r.ok) throw new Error(r.status); return r.json(); });
+  const waitHistory = (d) => new Promise((resolve) => {
+    if (!d.history_pending) { resolve(d); return; }
+    Unlock.loader.show(['Chargement de vos sorties plus anciennes…', 'Votre bilan arrive dès que tout est là']);
+    let tries = 0;
+    const again = () => getAnnee().then((x) => { if (!x.history_pending || ++tries > 40) resolve(x); else setTimeout(again, 4000); }).catch(() => resolve(d));
+    Unlock.onHistory = () => again();
+    Unlock.history.start();
+    setTimeout(again, 4000);
+  });
+  getAnnee().then(waitHistory)
     .then(async (d) => {
+      if (d.history_pending) throw new Error('historique');
       FRGEO = await frP;
       DATA = d; build(d);
       screensEl.innerHTML = SCREENS.map((s) => `<div class="scr" aria-hidden="true">${s.html}${s.hint ? '<p class="scr__hint">Touchez pour continuer</p>' : ''}</div>`).join('');
@@ -687,7 +699,7 @@
       if (String(e.message) === '401') return;
       Unlock.loader.hide();
       SCREENS.length = 0; SLUG = '';
-      add(`<div class="empty-ico">{{ icon('alert') }}</div><p class="t t--m">Bilan indisponible</p><p class="s">Le calcul n'a pas abouti. Réessayez dans quelques instants.</p>
+      add(`<div class="empty-ico">{{ icon('alert') }}</div><p class="t t--m">Bilan indisponible</p><p class="s">${String(e.message) === 'historique' ? 'Vos sorties plus anciennes sont encore en cours de chargement. Réessayez dans quelques minutes.' : 'Le calcul n\'a pas abouti. Réessayez dans quelques instants.'}</p>
         <div class="actions"><button type="button" class="btn-w btn-w--main" onclick="location.reload()">Réessayer</button><a class="btn-w btn-w--ghost" href="/">Revenir à la carte</a></div>`, 0, false);
       screensEl.innerHTML = `<div class="scr" style="z-index:3">${SCREENS[0].html}</div>`; progEl.innerHTML = '<span class="done"><b></b></span>';
       go(0);
