@@ -469,14 +469,6 @@
     $('p-state').hidden = n > 0;
     if (!n) { $('p-state').className = 'cprog__state is-empty'; $('p-state').textContent = 'Aucun bloc exploré dans cette commune pour ces filtres.'; $('p-kpi').innerHTML = ''; }
     const pctTxt = (p) => Unlock.fmt(p, p < 10 ? 1 : 0) + ' %';
-    if (n) {
-      const last = d.percent[n - 1];
-      // Gain sur 12 mois (ou depuis la 1re visite si plus récente)
-      const i0 = Math.max(0, n - 13), gain = last - (n > 12 ? d.percent[i0] : 0);
-      const since = n > 12 ? 'en 12 mois' : `depuis ${monthName(d.labels[0])} ${d.labels[0].slice(0, 4)}`;
-      $('p-kpi').innerHTML = `<b>${pctTxt(last)}</b><span>${Unlock.fmt(d.blocks[n - 1])} / ${Unlock.fmt(d.total_blocks)} blocs</span>`
-        + (gain > 0.05 ? `<span class="delta delta--up">+${Unlock.fmt(gain, gain < 10 ? 1 : 0)} pts ${since}</span>` : '');
-    }
     if (PR.chart) PR.chart.destroy();
     if (!n) { PR.chart = null; return; }
     // Départ à 0 % le mois précédant la 1re visite : la courbe montre toujours une montée, même sur un seul mois
@@ -485,6 +477,14 @@
     if (d.percent[0] > 0 && !(yr !== 'all' && d.labels[0] === `${yr}-01`)) {
       let [yy, mm] = d.labels[0].split('-').map(Number); mm--; if (!mm) { mm = 12; yy--; }
       d = { ...d, labels: [key(yy, mm), ...d.labels], percent: [0, ...d.percent], blocks: [0, ...d.blocks], new: [0, ...d.new], totals: [d.totals[0], ...d.totals] };
+    }
+    // Gain mesuré sur la courbe affichée : du 1er point visible (ou d'il y a 12 mois) au dernier,
+    // pour que la pastille et le graphique disent la même chose (ex. 7,6 % en janvier, 26,6 % en novembre : +19 pts)
+    {
+      const m = d.labels.length, last = d.percent[m - 1], i0 = Math.max(0, m - 13), gain = last - d.percent[i0];
+      const since = m > 13 ? 'en 12 mois' : `depuis ${monthName(d.labels[i0])} ${d.labels[i0].slice(0, 4)}`;
+      $('p-kpi').innerHTML = `<b>${pctTxt(last)}</b><span>${Unlock.fmt(d.blocks[m - 1])} / ${Unlock.fmt(d.total_blocks)} blocs</span>`
+        + (gain > 0.05 ? `<span class="delta delta--up">+${Unlock.fmt(gain, gain < 10 ? 1 : 0)} pts ${since}</span>` : '');
     }
     const ctx = $('c-prog').getContext('2d');
     const grad = ctx.createLinearGradient(0, 0, 0, 300);
