@@ -330,3 +330,107 @@
     if ((window.UNLOCK_CONFIG || {}).hist) setTimeout(() => U.history.start(), 2500);
   });
 })();
+
+/* ------------------------------------------------------------
+   Animations (v61) : chiffres qui montent, barres qui se remplissent,
+   cartes en cascade, pastille des sélecteurs qui glisse.
+   Aucun style au repos ne change. Coupé si « réduire les animations » est activé.
+   ------------------------------------------------------------ */
+(() => {
+  if (!('IntersectionObserver' in window) || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const ease = (p) => 1 - Math.pow(1 - p, 3);
+  const fmt = (n, d) => n.toLocaleString('fr-FR', { minimumFractionDigits: d, maximumFractionDigits: d }).replace(/ /g, ' ');
+  const shown = (el) => el.getClientRects().length > 0;
+
+  /* 1. Chiffres qui montent jusqu'à leur valeur, dès qu'ils sont à l'écran.
+        Seulement les valeurs purement numériques (« 1 156 », « 12 % », « 762 », « +5,5 % ») :
+        pas les dates (« Janvier 2026 ») ni les créneaux (« 18 h – 21 h »). */
+  const NUM = '.kpi__val, .stat__val[id], .stat__val > span[id], .city__pct, #dk-visited';
+  const parse = (s) => {
+    const m = String(s).replace(/[  ]/g, ' ').trim().match(/^([+]?)(\d{1,3}(?: \d{3})*|\d+)(,\d+)?( ?(?:%|km|pts?|blocs?))?$/);
+    if (!m) return null;
+    return { pre: m[1], n: parseFloat((m[2] + (m[3] || '')).replace(/ /g, '').replace(',', '.')), dec: m[3] ? m[3].length - 1 : 0, post: (m[4] || '').replace(' ', ' ') };
+  };
+  const pending = new Map();
+  function run(el, v) {
+    const from = el.__mLast || 0, final = el.__mFinal; el.__mLast = v.n;
+    if (from === v.n) { el.textContent = el.__mSet = final; return; }
+    const t0 = performance.now(), dur = from ? 500 : 750;
+    const step = (now) => {
+      if (el.__mFinal !== final) return;                       // une nouvelle valeur est arrivée entre-temps
+      const p = Math.min(1, (now - t0) / dur);
+      el.textContent = el.__mSet = p < 1 ? v.pre + fmt(from + (v.n - from) * ease(p), v.dec) + v.post : final;
+      if (p < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+  const numIO = new IntersectionObserver((es) => es.forEach((e) => {
+    if (!e.isIntersecting || !pending.has(e.target)) return;
+    const v = pending.get(e.target); pending.delete(e.target); numIO.unobserve(e.target); run(e.target, v);
+  }), { threshold: .3 });
+  function onNumber(el) {
+    if (el.textContent === el.__mSet) return;                  // c'est nous qui venons d'écrire
+    const txt = el.textContent, v = parse(txt);
+    if (!v || !shown(el)) { el.__mLast = v ? v.n : 0; el.__mFinal = txt; return; }
+    el.__mFinal = txt; pending.set(el, v);
+    el.textContent = el.__mSet = v.pre + fmt(el.__mLast || 0, v.dec) + v.post;
+    numIO.unobserve(el); numIO.observe(el);
+  }
+
+  /* 2. Barres ajoutées avec leur largeur déjà fixée : elles partent de 0 */
+  function growBars(root) {
+    const bars = root.matches && root.matches('.bar__fill') ? [root] : root.querySelectorAll ? root.querySelectorAll('.bar__fill') : [];
+    bars.forEach((b) => {
+      const w = b.style.width; if (!w || w === '0px' || w === '0%' || !shown(b)) return;
+      b.style.width = '0'; requestAnimationFrame(() => requestAnimationFrame(() => { b.style.width = w; }));
+    });
+  }
+
+  /* 4. Cartes qui arrivent en cascade quand elles entrent à l'écran */
+  const rvIO = new IntersectionObserver((es) => {
+    es.filter((e) => e.isIntersecting).forEach((e, i) => {
+      e.target.style.transitionDelay = `${Math.min(i, 6) * 70}ms`; e.target.classList.add('m-in'); rvIO.unobserve(e.target);
+      setTimeout(() => { e.target.style.transitionDelay = ''; }, 1200);
+    });
+  }, { threshold: .08 });
+  document.querySelectorAll('main .surface, main .kpi, .panel .stat').forEach((el) => {
+    if (el.parentElement && el.parentElement.closest('.m-rv')) return;   // une seule animation par bloc
+    el.classList.add('m-rv'); rvIO.observe(el);
+  });
+
+  /* 6. Sélecteurs (Tracés / Blocs / Communes / France, etc.) : la pastille glisse */
+  function setupSeg(seg) {
+    if (seg.__mInd) return;
+    const ind = document.createElement('span'); ind.className = 'seg__ind'; ind.setAttribute('aria-hidden', 'true'); seg.__mInd = ind;
+    const on = seg.querySelector('.seg__btn[aria-pressed="true"]');
+    const cs = on ? getComputedStyle(on) : null;
+    ind.style.background = cs && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' ? cs.backgroundColor : 'var(--ink)';
+    if (cs) ind.style.boxShadow = cs.boxShadow;
+    seg.prepend(ind); seg.classList.add('m-ind');
+    const place = (instant) => {
+      if (!seg.contains(ind)) seg.prepend(ind);
+      const b = seg.querySelector('.seg__btn[aria-pressed="true"]');
+      if (!b || !b.offsetWidth) { ind.style.opacity = '0'; return; }
+      if (instant) ind.style.transition = 'none';
+      ind.style.opacity = '1'; ind.style.top = b.offsetTop + 'px'; ind.style.height = b.offsetHeight + 'px';
+      ind.style.width = b.offsetWidth + 'px'; ind.style.transform = `translateX(${b.offsetLeft}px)`;
+      if (instant) { void ind.offsetWidth; ind.style.transition = ''; }
+    };
+    place(true);
+    new MutationObserver(() => place(false)).observe(seg, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-pressed'] });
+    if ('ResizeObserver' in window) new ResizeObserver(() => place(true)).observe(seg);
+  }
+  document.querySelectorAll('.seg').forEach(setupSeg);
+
+  /* Un seul observateur pour tout ce qui arrive après le chargement */
+  new MutationObserver((ms) => ms.forEach((m) => {
+    const t = m.target.nodeType === 3 ? m.target.parentElement : m.target;
+    if (!t || !t.closest) return;
+    const num = t.closest(NUM); if (num) onNumber(num);
+    m.addedNodes.forEach((n) => {
+      if (n.nodeType !== 1) return;
+      growBars(n);
+      if (n.matches('.seg')) setupSeg(n); n.querySelectorAll('.seg').forEach(setupSeg);
+    });
+  })).observe(document.body, { subtree: true, childList: true, characterData: true });
+})();
