@@ -47,7 +47,7 @@
   .actions, .swatches, .share { position: relative; z-index: 3; }
   .scr__hint { position: absolute; bottom: calc(var(--safe-b, 0px) + 20px); left: 0; right: 0; margin: 0; font-size: 13px; color: rgba(255,255,255,.4); pointer-events: none; }
 
-  .k { font-size: 11px; font-weight: 650; letter-spacing: .1em; text-transform: uppercase; color: rgba(255,255,255,.55); }
+  .k { display: block; line-height: 1.4; font-size: 11px; font-weight: 650; letter-spacing: .1em; text-transform: uppercase; color: rgba(255,255,255,.55); }
   .y-num { font-family: var(--font-display); font-weight: 800; letter-spacing: -.045em; line-height: .95; color: var(--a); font-variant-numeric: tabular-nums; }
   .y-num--xl { font-size: clamp(88px, 31vw, 128px); margin-top: 12px; }
   .y-num--l { font-size: clamp(64px, 23vw, 92px); margin-top: 14px; }
@@ -101,7 +101,7 @@
   .y-bar span { display: block; height: 100%; width: var(--w); border-radius: 9px; background: var(--a); transform-origin: left; }
   .row--dep { grid-template-columns: minmax(0, 1fr) auto; }
   .row--dep .y-bar { grid-column: 1 / -1; height: 7px; margin-top: 4px; }
-  .row--dep .row__s { grid-column: 1 / -1; font-size: 12px; color: rgba(255,255,255,.52); margin-top: 2px; }
+  .row--dep .row__s { grid-column: 1 / -1; font-size: 12px; color: rgba(255,255,255,.52); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   .mosaic { display: block; margin: 0 auto; }
   .zone { display: block; margin-top: 12px; font-size: 13.5px; font-weight: 650; color: rgba(255,255,255,.82); }
@@ -200,6 +200,7 @@
   }
   @media (max-height: 600px) {
     .vbars { height: 56px; } .row__n small { display: none; } .y-meta { margin-top: 10px; }
+    .row--dep .row__s { display: none; }
     .y-num--xl { font-size: 80px; }
   }
   @media (max-width: 340px) {
@@ -452,10 +453,10 @@
     // 6. Top communes
     SLUG = 'communes';
     if (d.communes.length) {
-      add(`<span class="k an" style="--d:100ms">Vos communes en ${YEAR}</span>
+      add(`<span class="k an" style="--d:100ms">Vos communes</span>
         <p class="t t--m an" style="--d:200ms">${d.communes.length > 1 ? `Le top ${d.communes.length} de l'année` : "La commune de l'année"}</p>
         <div class="list">${d.communes.map((cm, i) => `<div class="row an" style="--d:${250 + i * 130}ms"><span class="pos">${i + 1}</span>
-          <span class="row__n"><b>${esc(cm.name)}</b><small>${cm.new ? `Découverte en ${YEAR}` : `${pts(cm.points)} en ${YEAR}`}</small></span><span class="row__p">${pct(cm.percent)}</span>
+          <span class="row__n"><b>${esc(cm.name)}</b><small>${cm.new ? 'Découverte cette année' : `${pts(cm.points)} cette année`}</small></span><span class="row__p">${pct(cm.percent)}</span>
           <span class="y-bar"><span class="gx" style="--w:${Math.max(cm.percent, 1)}%;--d:${450 + i * 130}ms"></span></span></div>`).join('')}</div>`, 6000);
     }
 
@@ -463,12 +464,13 @@
     SLUG = 'departements';
     if (d.departements.length) {
       const n = d.departements_total || d.departements.length;
-      add(`<span class="k an" style="--d:100ms">Vos départements en ${YEAR}</span>
+      add(`<span class="k an" style="--d:100ms">Vos départements</span>
         <p class="t t--m an" style="--d:200ms">${n > 1 ? `${n} départements explorés` : `Un département exploré`}</p>
         <div class="list">${d.departements.map((dp, i) => `<div class="row row--dep an" style="--d:${250 + i * 140}ms">
           <span class="row__n"><b>${esc(dp.name)} <small style="display:inline;font-weight:600">(${esc(dp.code)})</small></b></span><span class="row__p">${pct(dp.percent, 1)}</span>
           <span class="y-bar"><span class="gx" style="--w:${Math.max(dp.percent, 1).toFixed(1)}%;--d:${450 + i * 140}ms"></span></span>
-          <span class="row__s">${dp.points > 0 ? `${pts(dp.points)} en ${YEAR} · ` : ''}${plural(dp.communes, 'commune explorée', 'communes explorées')}</span></div>`).join('')}</div>
+          <span class="row__s">${dp.points > 0 ? `${pts(dp.points)} cette année · ` : ''}${plural(dp.communes, 'commune explorée', 'communes explorées')}</span></div>`).join('')}</div>
+        ${n > d.departements.length ? `<p class="s an" style="--d:820ms;margin-top:10px">Et ${n - d.departements.length > 1 ? `${n - d.departements.length} autres départements` : 'un autre département'}</p>` : ''}
         <p class="s an" style="--d:900ms;font-size:12.5px">Part des communes du département où vous êtes passé.</p>`, 6000);
     }
 
@@ -477,11 +479,11 @@
     if (fr && fr.deps_year) {
       SLUG = 'france';
       const nn = fr.deps_new, all = nn === fr.deps_year;
-      const pill = !nn ? '' : `<span class="pill pill--up an" style="--d:${small ? 900 : 1100}ms">${all ? (fr.deps_year > 1 ? `Tous découverts en ${YEAR}` : `Découvert en ${YEAR}`) : `dont ${plural(nn, 'nouveau', 'nouveaux')}`}</span>`;
-      add(`<span class="k an" style="--d:100ms">Votre France en ${YEAR}</span>
+      const pill = !nn ? '' : `<span class="pill pill--up an" style="--d:${small ? 900 : 1100}ms">${all ? (fr.deps_year > 1 ? 'Tous découverts cette année' : 'Découvert cette année') : `dont ${plural(nn, 'nouveau', 'nouveaux')}`}</span>`;
+      add(`<span class="k an" style="--d:100ms">Votre France</span>
         <div style="margin-top:${small ? 10 : 16}px">${franceSVG(fr, small ? 200 : 250)}</div>
         <div class="y-num y-num--l an" style="--d:700ms"><span class="cnt" data-to="${fr.deps_year}">${fr.deps_year}</span></div>
-        <p class="t an" style="--d:850ms">${fr.deps_year > 1 ? 'départements explorés' : 'département exploré'} en ${YEAR}</p>
+        <p class="t an" style="--d:850ms">${fr.deps_year > 1 ? 'départements explorés' : 'département exploré'} cette année</p>
         ${pill}`, 6500);
 
       // 7 ter. Votre part de la France : communes explorées sur le total national
@@ -491,7 +493,7 @@
         <div class="y-num y-num--l pop" style="--d:250ms">${pctFr(part)}<small>${'\u00a0'}%</small></div>
         <p class="t an" style="--d:500ms">de la France explorée</p>
         <p class="s an" style="--d:650ms">${plural(fr.communes, 'commune explorée', 'communes explorées')} sur les ${nb(fmt(fr.total))} de France. Encore ${nb(fmt(reste))} à découvrir.</p>
-        ${fr.communes_new ? `<span class="pill pill--up an" style="--d:850ms">+${plural(fr.communes_new, 'commune découverte', 'communes découvertes')} en ${YEAR}</span>` : ''}`, 6000);
+        ${fr.communes_new ? `<span class="pill pill--up an" style="--d:850ms">+${plural(fr.communes_new, 'commune découverte', 'communes découvertes')} cette année</span>` : ''}`, 6000);
     }
 
     // 8. Story à partager

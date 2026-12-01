@@ -83,32 +83,45 @@
     </div>
     <div class="menu-cols">
     <div class="menu-col">
-    {% if my_athlete_id %}
-    <div class="idcard">
-      <div class="idcard__text">
-        <span class="idcard__label">Identifiant Strava</span>
-        <span class="idcard__num num" id="my-athlete-id">{{ my_athlete_id }}</span>
-      </div>
-      <button type="button" class="btn btn--outline btn--sm idcard__copy" data-copy="{{ my_athlete_id }}" aria-label="Copier l'identifiant Strava">
-        {{ icon('copy') }}Copier
-      </button>
-    </div>
+    {% if annee %}
+    <a class="annee-hero" href="/annee">
+      <span class="annee-hero__k">Rétrospective{% if annee.badge %}<i>Nouveau</i>{% endif %}{% if annee.preview %}<i class="is-admin">Aperçu</i>{% endif %}</span>
+      <span class="annee-hero__t">{{ annee.title }}</span>
+      <span class="annee-hero__s">Vos blocs, vos communes et vos départements de l'année.</span>
+      <span class="annee-hero__art" aria-hidden="true">{% for o in [0.14, 0.3, 0.14, 0.5, 0.3, 0.75, 0.5, 0.3, 0.14, 1, 0.75, 0.14, 0.5, 0.3, 0.14, 0.3] %}<span style="opacity:{{ o }}"></span>{% endfor %}</span>
+      <span class="annee-hero__foot"><span>{{ annee.sub|replace("Disponible jusqu'au", "Jusqu'au") }}</span><span class="annee-hero__go">Voir mon année{{ icon('chev') }}</span></span>
+    </a>
     {% endif %}
 
+    {% if devine or leaderboard_enabled %}
+    <p class="menu-sec">Jouer et explorer</p>
     <ul class="menu-group">
-      {% if annee %}<li><a class="menu-item menu-item--annee" href="/annee">{{ icon('star') }}<span>{{ annee.title }}{% if annee.badge %}<span class="badge-new">Nouveau</span>{% endif %}{% if annee.preview %}<span class="badge-new badge-new--admin">Aperçu</span>{% endif %}<small>{{ annee.sub }}</small></span>{{ icon('chev', 'i menu-item__chev') }}</a></li>{% endif %}
-      <li><button type="button" class="menu-item" data-install hidden>{{ icon('install') }}<span>Installer l'app<small>Ajoutez Unlock à votre écran d'accueil</small></span>{{ icon('chev', 'i menu-item__chev') }}</button></li>
-      {% if is_admin %}<li><a class="menu-item" href="/admin">{{ icon('gauge') }}<span>Tableau de bord<small>Réservé à l'administrateur</small></span>{{ icon('chev', 'i menu-item__chev') }}</a></li>{% endif %}
-      {% if leaderboard_enabled %}<li><a class="menu-item" href="/leaderboard">{{ icon('trophy') }}<span>Classement</span>{{ icon('chev', 'i menu-item__chev') }}</a></li>{% endif %}
-      {% if donations_enabled %}<li><a class="menu-item menu-item--support" href="/soutenir/go" target="_blank" rel="noopener" data-sheet-open="sheet-support">{{ icon('heart') }}<span>Soutenir Unlock<small>Aider à couvrir les frais de l'app</small></span>{{ icon('chev', 'i menu-item__chev') }}</a></li>{% endif %}
       {% if devine %}<li><a class="menu-item menu-item--devine" href="/devine">{{ icon('lock' if devine.lock else 'compass') }}<span>Devine la commune{% if devine.ready %}<span class="dot-new" role="img" aria-label="À jouer aujourd'hui"></span>{% endif %}<small>{{ devine.sub }}</small></span>{{ icon('chev', 'i menu-item__chev') }}</a></li>{% endif %}
-      <li><a class="menu-item" href="/confidentialite">{{ icon('shield') }}<span>Mes données<small>Ce que nous utilisons et comment le supprimer</small></span>{{ icon('chev', 'i menu-item__chev') }}</a></li>
+      {% if leaderboard_enabled %}<li><a class="menu-item" href="/leaderboard">{{ icon('trophy') }}<span>Classement</span>{{ icon('chev', 'i menu-item__chev') }}</a></li>{% endif %}
+    </ul>
+    {% endif %}
+
+    <p class="menu-sec">Vos données</p>
+    <ul class="menu-group">
       <li><button type="button" class="menu-item" data-export>{{ icon('download') }}<span>Télécharger mes chiffres<small>Communes, lieux, évolution, records (CSV)</small></span>{{ icon('chev', 'i menu-item__chev') }}</button></li>
-      <li><a class="menu-item" href="{{ linkedin_url }}" target="_blank" rel="noopener" data-track="contact_clic">{{ icon('msg') }}<span>Contacter le créateur<small>Théophile Sénéchal sur LinkedIn</small></span>{{ icon('chev', 'i menu-item__chev') }}</a></li>
+      <li><a class="menu-item" href="/confidentialite">{{ icon('shield') }}<span>Mes données<small>Ce que nous utilisons et comment le supprimer</small></span>{{ icon('chev', 'i menu-item__chev') }}</a></li>
     </ul>
     </div>
     <div class="menu-col">
+    <p class="menu-sec">Unlock</p>
     <ul class="menu-group">
+      <li><button type="button" class="menu-item" data-install hidden>{{ icon('install') }}<span>Installer l'app<small>Ajoutez Unlock à votre écran d'accueil</small></span>{{ icon('chev', 'i menu-item__chev') }}</button></li>
+      {% if donations_enabled %}<li><a class="menu-item menu-item--support" href="/soutenir/go" target="_blank" rel="noopener" data-sheet-open="sheet-support">{{ icon('heart') }}<span>Soutenir Unlock<small>Aider à couvrir les frais de l'app</small></span>{{ icon('chev', 'i menu-item__chev') }}</a></li>{% endif %}
+      <li><a class="menu-item" href="{{ linkedin_url }}" target="_blank" rel="noopener" data-track="contact_clic">{{ icon('msg') }}<span>Contacter le créateur<small>Théophile Sénéchal sur LinkedIn</small></span>{{ icon('chev', 'i menu-item__chev') }}</a></li>
+      {% if is_admin %}<li><a class="menu-item" href="/admin">{{ icon('gauge') }}<span>Tableau de bord<small>Réservé à l'administrateur</small></span>{{ icon('chev', 'i menu-item__chev') }}</a></li>{% endif %}
+    </ul>
+
+    <p class="menu-sec">Compte</p>
+    <ul class="menu-group">
+      {% if my_athlete_id %}<li class="idline">
+        <span class="idline__txt">Identifiant Strava <b class="num" id="my-athlete-id">{{ my_athlete_id }}</b></span>
+        <button type="button" class="idline__copy" data-copy="{{ my_athlete_id }}" aria-label="Copier l'identifiant Strava">{{ icon('copy') }}Copier</button>
+      </li>{% endif %}
       <li><form class="menu-form" method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf_token }}"><button type="submit" class="menu-item" data-track="deconnexion_clic">{{ icon('logout') }}<span>Se déconnecter<small>Révoque l'accès Strava sur cet appareil</small></span>{{ icon('chev', 'i menu-item__chev') }}</button></form></li>
       <li><button type="button" class="menu-item menu-item--danger" data-sheet-open="sheet-delete">{{ icon('trash') }}<span>Supprimer mes données<small>Déconnecte Strava et efface tout</small></span>{{ icon('chev', 'i menu-item__chev') }}</button></li>
     </ul>

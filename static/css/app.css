@@ -325,40 +325,61 @@ p { margin: 0; }
   .sheet__grip { display: none; }
 }
 
-/* Carte identifiant Strava */
-.idcard {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 14px 16px; margin-bottom: 14px; border-radius: var(--r-md);
-  background: var(--canvas); border: 1px solid var(--line);
-}
-.idcard__text { display: grid; gap: 4px; min-width: 0; }
-.idcard__label { display: flex; align-items: center; gap: 8px; font-size: .6875rem; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
-.idcard__num { font-family: var(--font-display); font-weight: 750; font-size: 1.5rem; letter-spacing: .02em; color: var(--ink); user-select: all; overflow-wrap: anywhere; }
-.idcard__copy { flex-shrink: 0; background: var(--surface); }
-.idcard__copy.is-done { border-color: var(--ok); color: var(--ok); }
-
-/* Menu : groupes de boutons clairement séparés */
+/* Menu : rubriques titrées, groupes en cartes douces */
+.menu-sec { margin: 18px 4px 8px; font-size: .6875rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
 .menu-group {
-  list-style: none; margin: 0 0 12px; padding: 0; border-radius: var(--r-md);
-  background: var(--canvas); border: 1px solid var(--line); overflow: hidden;
+  list-style: none; margin: 0; padding: 4px; border-radius: var(--r-lg);
+  background: var(--canvas); overflow: hidden;
 }
 .menu-group li + li { border-top: 1px solid var(--line); }
+.menu-group li:has(> [hidden]) { display: none; }
 .menu-item {
-  display: flex; align-items: center; gap: 14px; width: 100%; min-height: 60px; padding: 10px 14px;
-  border: 0; background: transparent; text-align: left; text-decoration: none;
+  display: flex; align-items: center; gap: 14px; width: 100%; min-height: 60px; padding: 10px 12px;
+  border: 0; border-radius: 14px; background: transparent; text-align: left; text-decoration: none;
   font-weight: 650; color: var(--ink); transition: background .15s;
 }
 .menu-form { margin: 0; }
 .menu-item:hover { background: var(--surface); }
 .menu-item:focus-visible { outline-offset: -2px; }
 .menu-item > span { flex: 1; min-width: 0; }
-/* Icône du menu dans un carré neutre (36 px) */
-.menu-item > .i:first-child { box-sizing: border-box; width: 36px; height: 36px; padding: 8px; border-radius: 10px; background: var(--surface); color: var(--ink-2); box-shadow: 0 0 0 1px var(--line); }
+/* Icône du menu sur fond rose pâle (36 px) */
+.menu-item > .i:first-child { box-sizing: border-box; width: 36px; height: 36px; padding: 8px; border-radius: 10px; background: var(--brand-50); color: var(--brand); }
 .menu-item small { display: block; margin-top: 2px; font-weight: 500; color: var(--muted); font-size: var(--fs-xs); }
 .menu-item__chev { width: 18px; height: 18px; flex-shrink: 0; color: var(--line-2); transition: transform .15s, color .15s; }
 .menu-item:hover .menu-item__chev { color: var(--muted); transform: translateX(2px); }
 .menu-item--danger { color: var(--danger); }
-.menu-item--danger > .i:first-child { background: #FDECEA; color: var(--danger); box-shadow: none; }
+.menu-item--danger > .i:first-child { background: #FDECEA; color: var(--danger); }
+/* Identifiant Strava : une ligne dans « Compte » */
+.idline { display: flex; align-items: center; gap: 10px; padding: 12px 12px 12px 14px; font-size: var(--fs-sm); color: var(--muted); }
+.idline__txt { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.idline__txt b { font-family: var(--font-display); font-weight: 750; font-size: 1.0625rem; letter-spacing: .02em; color: var(--ink); user-select: all; }
+.idline__copy { flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px; border-radius: 999px;
+  border: 1px solid var(--line-2); background: var(--surface); font: inherit; font-size: var(--fs-sm); font-weight: 650; color: var(--ink-2); cursor: pointer; }
+.idline__copy .i { width: 15px; height: 15px; }
+.idline__copy.is-done { border-color: var(--ok); color: var(--ok); }
+/* Rétrospective : carte mise en avant en haut du menu */
+.annee-hero { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 14px; align-items: center; padding: 18px 18px 16px;
+  border-radius: 20px; overflow: hidden; text-decoration: none; color: #fff;
+  background: radial-gradient(120% 140% at 100% 0%, #8E1028 0%, var(--brand) 38%, #3A0412 72%, #1E0A10 100%); box-shadow: 0 14px 30px -18px rgba(74, 4, 18, .7); }
+.annee-hero:focus-visible { outline: 3px solid var(--brand-100); outline-offset: 2px; }
+.annee-hero__k { grid-column: 1; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: .6875rem; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: rgba(255, 255, 255, .75); }
+.annee-hero__k i { font-style: normal; padding: 3px 8px; border-radius: 999px; background: #FF5C70; color: #2A030B; letter-spacing: .04em; }
+.annee-hero__k i.is-admin { background: rgba(255, 255, 255, .16); color: #fff; }
+.annee-hero__t { grid-column: 1; font-family: var(--font-display); font-weight: 800; font-size: clamp(1.25rem, 5.6vw, 1.5rem); letter-spacing: -.035em; line-height: 1.05; }
+.annee-hero__s { grid-column: 1; font-size: var(--fs-sm); color: rgba(255, 255, 255, .78); line-height: 1.4; }
+.annee-hero__art { grid-column: 2; grid-row: 1 / span 3; display: grid; grid-template-columns: repeat(4, 14px); gap: 4px; }
+.annee-hero__art span { width: 14px; height: 14px; border-radius: 4px; background: #fff; }
+.annee-hero__foot { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; font-size: var(--fs-xs); color: rgba(255, 255, 255, .72); }
+.annee-hero__go { display: inline-flex; align-items: center; gap: 2px; padding: 8px 10px 8px 14px; border-radius: 999px; background: #fff; color: var(--brand-deep); font-weight: 700; font-size: var(--fs-sm); white-space: nowrap; transition: transform .15s; }
+.annee-hero__go .i { width: 16px; height: 16px; }
+.annee-hero:hover .annee-hero__go { transform: translateX(2px); }
+@media (max-width: 359px) {
+  .annee-hero__art { display: none; } .annee-hero__t { font-size: 1.3rem; }
+  .annee-hero__go { font-size: var(--fs-xs); padding: 7px 8px 7px 12px; }
+  .annee-hero .annee-hero__foot > span:first-child { white-space: normal; }
+  .menu-item { gap: 12px; } .menu-item__chev { display: none; }
+}
+.annee-hero__foot > span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .menu-foot { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: var(--fs-xs); color: var(--muted); }
 .menu-foot a { color: var(--muted); text-decoration: none; }
 .menu-foot a:hover { color: var(--brand); text-decoration: underline; }
@@ -573,6 +594,7 @@ html:has(.mapview), html:has(.mapview) body { height: 100%; overflow: hidden; ov
   .menu-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
   .menu-col { display: grid; gap: 12px; align-content: start; }
   .menu-col > * { margin-top: 0 !important; margin-bottom: 0 !important; }
+  .menu-col > .menu-sec { margin: 6px 4px -4px !important; }
   .support { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 28px; align-items: start; }
   .support__col { display: grid; gap: 12px; align-content: start; }
   .support__foot { position: static; margin: 4px 0 0; padding: 0; }
@@ -931,7 +953,6 @@ html:has(.mapview), html:has(.mapview) body { height: 100%; overflow: hidden; ov
 @media (max-width: 767px) {
   .mapview.has-annee .leaflet-bottom { bottom: calc(var(--panel-h, 120px) + var(--annee-h, 0px)); }
 }
-.menu-item--annee > .i:first-child { background: var(--brand); color: #fff; box-shadow: none; }
 .badge-new { display: inline-block; margin-left: 8px; padding: 2px 7px; border-radius: 999px; background: var(--brand-100); color: var(--brand); font-size: .6875rem; font-weight: 700; line-height: 1.4; vertical-align: 1px; white-space: nowrap; }
 .dot-new { display: inline-block; width: 8px; height: 8px; margin-left: 8px; border-radius: 50%; background: var(--brand); vertical-align: 2px; }
 .badge-new--admin { background: var(--canvas); color: var(--ink-2); box-shadow: inset 0 0 0 1px var(--line-2); }
