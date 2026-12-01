@@ -60,7 +60,7 @@ LINKEDIN_URL = 'https://www.linkedin.com/in/th%C3%A9ophile-s%C3%A9n%C3%A9chal-51
 # Dons (facultatif) : lien de la page Ko-fi. Vide = rien ne s'affiche dans l'app.
 KOFI_URL = os.getenv('KOFI_URL', '').strip()
 if KOFI_URL and not KOFI_URL.startswith('https://'): KOFI_URL = ''
-ASSET_VERSION = '2026.12.01b'
+ASSET_VERSION = '2026.12.01d'
 
 # Utilisateurs actifs = au moins une connexion sur cette période (affiché sur la page de connexion)
 ACTIVE_WINDOW_DAYS = 31
@@ -191,7 +191,7 @@ def inject_globals():
         'session_user': 'access_token' in session,
         'csrf_token': session['csrf'],
         'site_owner': SITE_OWNER,
-        'legal_updated': '14 novembre 2026',
+        'legal_updated': '1er décembre 2026',
         'inactive_days': INACTIVE_DAYS,
         'is_admin': is_admin(),
         'carto_key': os.getenv('CARTO_API_KEY', ''),
@@ -209,6 +209,8 @@ def inject_globals():
         # Mesure d'usage : chargée pour les personnes connectées, jamais pour l'admin ni après un refus
         'suivi': _usage_on(),
         'suivi_off': bool(session.get('suivi_off')),
+        # Signature Strava : ligne du menu (None si la fonction est coupée ou réservée à l'admin)
+        'sig': sig_menu() if request.endpoint not in ('static', None) else None,
     }
 
 def sync_state():
@@ -786,6 +788,7 @@ def active_users_count():
 USER_TABLES = (('usage_events', 'athlete_id'), ('usage_premieres', 'athlete_id'), ('usage_jours', 'athlete_id'),
                ('usage_sessions', 'athlete_id'), ('usage_profils', 'athlete_id'),
                ('devine_parties', 'athlete_id'), ('city_scores', 'athlete_id'), ('activities', 'athlete_id'), ('api_cache', 'athlete_id'),
+               ('signature_sorties', 'athlete_id'),
                ('profiles', 'id'), ('strava_users', 'athlete_id'))
 
 def _delete_user_rows(athlete_id, raison='suppression'):
@@ -889,7 +892,10 @@ def delete_account():
 
 @app.route('/callback')
 def callback():
+    # Retour d'une demande d'écriture pour la signature Strava (personne déjà connectée)
+    sig_pending = session.pop('sig_pending', None) if 'access_token' in session else None
     if request.args.get('error'):
+        if sig_pending is not None: return redirect('/?signature=refus')
         return redirect(url_for('login_page', error='denied'))
     # Le state est obligatoire : sans lui, un lien piégé pourrait connecter quelqu'un au compte d'un autre
     expected_state = session.pop('oauth_state', None)
@@ -916,6 +922,8 @@ def callback():
         return redirect(url_for('login_page', error='network'))
     if res.status_code == 200:
         data = res.json()
+        if sig_pending is not None:
+            return _sig_callback(data, granted, sig_pending)
         token = data.get('access_token')
         athlete_info = data.get('athlete', {})
         athlete_id = athlete_info.get('id')
@@ -957,6 +965,14 @@ def callback():
             session['suivi_off'] = _usage_refus(athlete_id)
             if session.get('cgu') == CGU_VERSION: _save_cgu(athlete_id)
             session['name_at'] = time.time()
+            # Connexion classique (lecture seule) : l'écriture de la signature n'est plus accordée, la ligne du menu le dira
+            if 'activity:write' not in granted:
+                try:
+                    with _engine().begin() as conn:
+                        conn.execute(text("UPDATE strava_users SET sig_write = FALSE WHERE athlete_id = :a AND sig_write"), {"a": athlete_id})
+                except Exception:
+                    pass   # migration de la signature pas encore faite
+            session.pop('sig', None)
             try:
                 with _engine().begin() as conn:
                     conn.execute(text("UPDATE strava_users SET refresh_token = :r WHERE athlete_id = :a"),
@@ -3430,6 +3446,7 @@ USAGE_EVENTS = {
     'lieux_recherche', 'lieux_fiche', 'lieux_onglet', 'lieux_departement', 'lieux_filtre', 'lieux_bulle',
     'annee_ecran', 'annee_telecharge', 'annee_partage', 'annee_theme',
     'devine_indice', 'devine_reponse',
+    'signature_carte', 'signature_reglage',
     'erreur_js', 'erreur_api', 'api_lente',
 }
 # Pas de « première fois » pour ces événements (bruit technique)
@@ -3746,6 +3763,403 @@ def admin_usage():
         return jsonify({"error": "Lancez la migration 2026-11-14_usage.sql dans Supabase." if missing else "Calcul impossible pour le moment.",
                         "migration": missing}), 200 if missing else 500
     return app.response_class(json.dumps(out, default=str), mimetype='application/json')
+
+
+# ============================================================
+# SIGNATURE STRAVA (v61)
+# ============================================================
+# À la demande de l'utilisateur seulement, une ligne Unlock est ajoutée sous la description de ses NOUVELLES sorties :
+#   🔓 Nouvelle commune explorée : Bouguenais · unlock-app.fr
+# Règles :
+#   - accord explicite : l'écriture (scope activity:write) est demandée à part, depuis le menu ou la carte (API Policy §7.2) ;
+#   - seulement les sorties commencées après l'activation, et de moins de 14 jours ;
+#   - une seule fois par sortie : jamais remise si l'utilisateur l'a effacée, jamais sur une sortie « Moi uniquement » ;
+#   - le texte d'origine n'est jamais modifié, la ligne est ajoutée en dessous ;
+#   - la ligne ne parle que des chiffres de l'utilisateur, sur sa propre sortie (aucune donnée d'un autre athlète).
+# Mémoire gardée : identifiant de la sortie traitée et date, effacés après 30 jours (table signature_sorties).
+# Variable SIGNATURE : 'admin' (par défaut, visible par l'admin seulement), 'on' (tout le monde), 'off' (coupé).
+# Migration : migrations/2026-12-01_signature.sql.
+SIGNATURE_MODE = os.getenv('SIGNATURE', 'admin').strip().lower()
+SIG_SITE = 'unlock-app.fr'
+SIG_SCOPE = 'activity:read_all,activity:write'
+SIG_CAPS = (10, 25, 50, 75, 100)
+SIG_MAX_AGE_DAYS = 14        # une sortie plus ancienne n'est jamais signée
+SIG_KEEP_DAYS = 30           # mémoire des sorties traitées
+SIG_PER_CALL = 2             # sorties traitées par appel : 2 requêtes Strava chacune (limite de 10 s de Vercel)
+SIG_CARD_DAYS = 3            # la carte de découverte ne parle que d'une sortie récente
+
+# « 1er passage dans le Morbihan », « en Ardèche », « à Paris »
+_DEP_DANS = {
+    '01': "dans l'", '02': "dans l'", '03': "dans l'", '04': 'dans les ', '05': 'dans les ', '06': 'dans les ', '07': 'en ',
+    '08': 'dans les ', '09': 'en ', '10': "dans l'", '11': "dans l'", '12': 'en ', '13': 'dans les ', '14': 'dans le ',
+    '15': 'dans le ', '16': 'en ', '17': 'en ', '18': 'dans le ', '19': 'en ', '2A': 'en ', '2B': 'en ', '21': 'en ',
+    '22': 'dans les ', '23': 'dans la ', '24': 'en ', '25': 'dans le ', '26': 'dans la ', '27': "dans l'", '28': 'en ',
+    '29': 'dans le ', '30': 'dans le ', '31': 'en ', '32': 'dans le ', '33': 'en ', '34': "dans l'", '35': 'en ',
+    '36': "dans l'", '37': 'en ', '38': 'en ', '39': 'dans le ', '40': 'dans les ', '41': 'en ', '42': 'dans la ',
+    '43': 'en ', '44': 'en ', '45': 'dans le ', '46': 'dans le ', '47': 'en ', '48': 'en ', '49': 'en ', '50': 'dans la ',
+    '51': 'dans la ', '52': 'en ', '53': 'en ', '54': 'en ', '55': 'dans la ', '56': 'dans le ', '57': 'en ', '58': 'dans la ',
+    '59': 'dans le ', '60': "dans l'", '61': "dans l'", '62': 'dans le ', '63': 'dans le ', '64': 'dans les ', '65': 'dans les ',
+    '66': 'dans les ', '67': 'dans le ', '68': 'dans le ', '69': 'dans le ', '70': 'en ', '71': 'en ', '72': 'dans la ',
+    '73': 'en ', '74': 'en ', '75': 'à ', '76': 'en ', '77': 'en ', '78': 'dans les ', '79': 'dans les ', '80': 'dans la ',
+    '81': 'dans le ', '82': 'en ', '83': 'dans le ', '84': 'dans le ', '85': 'en ', '86': 'dans la ', '87': 'en ',
+    '88': 'dans les ', '89': "dans l'", '90': 'dans le ', '91': "dans l'", '92': 'dans les ', '93': 'en ', '94': 'dans le ',
+    '95': 'dans le ', '971': 'en ', '972': 'en ', '973': 'en ', '974': 'à ', '976': 'à ',
+}
+
+def _dep_dans(dep):
+    nom = DEPARTEMENTS.get(dep)
+    if not nom: return None
+    return _DEP_DANS.get(dep, 'dans le département ') + nom
+
+def _sig_round(x, nd):
+    """Arrondi comme l'app (toLocaleString : demi vers le haut), virgule décimale."""
+    v = math.floor(x * 10 ** nd + 0.5) / 10 ** nd
+    return f"{v:.{nd}f}".replace('.', ',')
+
+def _sig_pct(p):
+    """Même affichage que la carte : 1 décimale sous 10 %, entier au-dessus."""
+    return _sig_round(p, 1 if 0 < p < 10 else 0) + ' %'
+
+def _sig_gain(g, n_new):
+    if g >= 0.05:
+        s = _sig_round(g, 1 if g < 10 else 0)
+        return f"+{s} {'pt' if float(s.replace(',', '.')) < 2 else 'pts'}"
+    return f"+{n_new} bloc{'s' if n_new > 1 else ''}"
+
+def _de(nom):
+    """« de Lyon », « du Mans », « des Sables-d'Olonne », « d'Angers »."""
+    if nom.startswith('Le '): return 'du ' + nom[3:]
+    if nom.startswith('Les '): return 'des ' + nom[4:]
+    if nom[:1] in 'AEIOUYÉÈÊÂÎÔ': return 'd’' + nom
+    return 'de ' + nom
+
+def _sig_pick(run_cells, new_cells, later_new, code_of, names, stats, dep_codes, today, all_too):
+    """Choisit LA phrase de la sortie (une seule, la plus forte). Fonction pure, testée à part.
+    run_cells : blocs de la sortie ; new_cells : ceux qu'elle a débloqués (jamais vus avant) ;
+    later_new : blocs débloqués par des sorties plus récentes (retirés du « total » pour être exact à la date de la sortie) ;
+    code_of : bloc -> code INSEE ; names : code -> nom ; stats : code -> (blocs vus aujourd'hui, total de blocs) ;
+    dep_codes : département -> codes des communes visitées. Renvoie {'kind', 'text'} ou None."""
+    run_n, new_n, later_n = defaultdict(int), defaultdict(int), defaultdict(int)
+    for c in run_cells:
+        if c in code_of: run_n[code_of[c]] += 1
+    for c in new_cells:
+        if c in code_of: new_n[code_of[c]] += 1
+    for c in later_new:
+        if c in code_of: later_n[code_of[c]] += 1
+
+    def before(code):
+        b = stats.get(code, (0, 0))[0]
+        return b - later_n.get(code, 0) - new_n.get(code, 0)
+
+    def after(code):
+        return stats[code][0] - later_n.get(code, 0)
+
+    known = [c for c in run_n if c in stats and stats[c][1] > 0 and c in names]
+    if not known:
+        n = len(new_cells)
+        if not n: return None
+        return {'kind': 'blocs', 'text': f"{n} nouveaux blocs explorés" if n > 1 else "1 nouveau bloc exploré"}
+
+    gained = sorted((c for c in known if new_n.get(c)), key=lambda c: (-new_n[c], -run_n[c], c))
+    fresh = [c for c in gained if before(c) <= 0]
+    # 1. Premier passage dans un département (toutes ses communes visitées le sont pour la première fois)
+    deps = []
+    for c in fresh:
+        d = dep_of(c)
+        if d in deps or not _dep_dans(d): continue
+        if all(before(x) <= 0 for x in dep_codes.get(d, {c})): deps.append(d)
+    if deps:
+        return {'kind': 'dep', 'text': f"1er passage {_dep_dans(deps[0])}"}
+    # 2. Nouvelles communes
+    if fresh:
+        k = len(fresh)
+        if k == 1: t = f"Nouvelle commune explorée : {names[fresh[0]]}"
+        elif k == 2: t = f"2 nouvelles communes explorées : {names[fresh[0]]} et {names[fresh[1]]}"
+        else: t = f"{k} nouvelles communes explorées, dont {names[fresh[0]]}"
+        return {'kind': 'commune', 'text': t}
+    # 3. Cap franchi (10, 25, 50, 75, 100 %)
+    best = None
+    for c in gained:
+        tot = stats[c][1]
+        pb, pa = before(c) / tot * 100, after(c) / tot * 100
+        for cap in SIG_CAPS:
+            if pb < cap <= pa and (best is None or cap > best[0]): best = (cap, c)
+    if best:
+        cap, c = best
+        return {'kind': 'cap', 'text': f"Cap des {cap} % {_de(names[c])} franchi"}
+    # 4. Progression dans la commune où la sortie a le plus débloqué
+    if gained:
+        c = gained[0]
+        tot = stats[c][1]
+        g = new_n[c] / tot * 100
+        when = "aujourd'hui" if today else 'sur cette sortie'
+        return {'kind': 'progres', 'text': f"{names[c]} : {_sig_pct(after(c) / tot * 100)} au total, {_sig_gain(g, new_n[c])} {when}"}
+    # 5. Rien de nouveau : seulement si l'utilisateur l'a demandé
+    if all_too:
+        c = sorted(known, key=lambda c: (-run_n[c], c))[0]
+        return {'kind': 'total', 'text': f"{names[c]} : {_sig_pct(after(c) / stats[c][1] * 100)} exploré au total"}
+    return None
+
+def _sig_line(acts, data, grid, act_id, all_too):
+    """Phrase de la sortie act_id, avec les chiffres de la carte (« Tous les sports », « toutes les années »)."""
+    ids = [str(a['id']) for a in acts]
+    if str(act_id) not in ids: return None
+    i0 = ids.index(str(act_id))
+    dlat = grid / M_PER_DEG
+    later = []   # la sortie puis les plus récentes, dans l'ordre
+    for a in acts[i0:]:
+        try:
+            pts = polyline.decode(a['polyline'])
+        except Exception:
+            pts = []
+        later.append(set(get_cells_from_polyline(pts, dlat)) if len(pts) >= 2 else set())
+    run_cells = later[0]
+    if not run_cells: return None
+    union = set().union(*later)
+    cnt = {}
+    for row in data.get('grid_cells') or []:
+        k = (row[0], row[1])
+        if k in union: cnt[k] = row[2]
+    # Premier passage : nombre de sorties sur le bloc = celles de cette liste uniquement
+    first_by = {}
+    for c in union:
+        n_here = sum(1 for s in later if c in s)
+        if cnt.get(c, n_here + 1) - n_here <= 0:   # bloc absent de la carte : compté comme déjà vu (prudence)
+            first_by[c] = next(j for j, s in enumerate(later) if c in s)
+    new_cells = {c for c, j in first_by.items() if j == 0}
+    later_new = {c for c, j in first_by.items() if j > 0}
+    code_of, names = {}, {}
+    cells = sorted(union)
+    if DB_URL and cells:
+        with _engine().connect() as conn:
+            rows = conn.execute(text("""
+                SELECT p.n, min(c.code_insee) AS code FROM unnest(CAST(:la AS float8[]), CAST(:lo AS float8[]), CAST(:n AS int[])) AS p(la, lo, n)
+                JOIN communes c ON ST_Intersects(c.geometry, ST_SetSRID(ST_MakePoint(p.lo, p.la), 4326))
+                WHERE c.code_insee IS NOT NULL GROUP BY p.n"""),
+                {"la": [c[0] for c in cells], "lo": [c[1] for c in cells], "n": list(range(len(cells)))}).fetchall()
+            for r in rows: code_of[cells[r.n]] = r.code
+            codes = sorted(set(code_of.values()))
+            if codes:
+                for r in conn.execute(text("SELECT code_insee, min(nom_commune) AS nom FROM communes WHERE code_insee = ANY(:c) GROUP BY 1"),
+                                      {"c": codes}):
+                    names[r.code_insee] = r.nom
+    stats, dep_codes = {}, defaultdict(set)
+    for c in data.get('top_municipalities') or []:
+        if not c.get('code'): continue
+        stats[c['code']] = (c['stats']['blocks'], c['stats']['total_blocks'])
+        dep_codes[c.get('dep') or dep_of(c['code'])].add(c['code'])
+    try:
+        today = acts[i0]['start_date_local'][:10] == _today_paris().isoformat()
+    except Exception:
+        today = False
+    pick = _sig_pick(run_cells, new_cells, later_new, code_of, names, stats, dep_codes, today, all_too)
+    if not pick: return None
+    return {**pick, 'line': f"\U0001F513 {pick['text']} · {SIG_SITE}"}
+
+def sig_available():
+    if not (DB_URL and 'access_token' in session): return False
+    return SIGNATURE_MODE == 'on' or (SIGNATURE_MODE == 'admin' and is_admin())
+
+def _sig_prefs(aid):
+    """Réglages enregistrés. None si la migration n'est pas faite."""
+    try:
+        with _engine().connect() as conn:
+            r = conn.execute(text("SELECT sig_on, sig_all, sig_write, sig_since FROM strava_users WHERE athlete_id = :a"),
+                             {"a": aid}).fetchone()
+    except Exception as e:
+        print(f"Signature (migration 2026-12-01_signature.sql faite ?) : {e}")
+        return None
+    if not r: return {'on': False, 'all': False, 'write': False, 'since': None}
+    return {'on': bool(r.sig_on), 'all': bool(r.sig_all), 'write': bool(r.sig_write), 'since': r.sig_since}
+
+def _sig_session(p):
+    session['sig'] = {'on': bool(p and p['on']), 'write': bool(p and p['write']), 'missing': p is None}
+    return session['sig']
+
+def sig_menu():
+    """Ligne « Signature Strava » du menu (lue une fois par session, puis à chaque réglage)."""
+    if not sig_available(): return None
+    return session.get('sig') or _sig_session(_sig_prefs(session.get('athlete_id')))
+
+def _sig_write(token, act_id, line):
+    """Ajoute la ligne sous la description. Renvoie 'ok', 'deja', 'privee', 'absente', 'droits', 'auth' ou 'erreur'."""
+    h = {'Authorization': f'Bearer {token}'}
+    url = f"https://www.strava.com/api/v3/activities/{int(act_id)}"
+    try:
+        r = requests.get(url, headers=h, timeout=8)
+    except Exception:
+        return 'erreur'
+    _record_rate_limit(r)
+    if r.status_code == 401: return 'auth'
+    if r.status_code == 404: return 'absente'
+    if r.status_code != 200: return 'erreur'
+    a = r.json()
+    if a.get('private') or a.get('visibility') == 'only_me': return 'privee'
+    desc = (a.get('description') or '').rstrip()
+    if SIG_SITE in desc: return 'deja'
+    try:
+        r = requests.put(url, headers=h, json={'description': f"{desc}\n\n{line}" if desc else line}, timeout=8)
+    except Exception:
+        return 'erreur'
+    _record_rate_limit(r)
+    if r.status_code == 200: return 'ok'
+    if r.status_code in (401, 403): return 'droits'
+    if r.status_code == 404: return 'absente'
+    return 'erreur'
+
+def _sig_grid():
+    v = request.args.get('grid', type=int) or (request.get_json(silent=True) or {}).get('grid')
+    return v if v in ALLOWED_GRID_SIZES else 250
+
+def _sig_preview(grid):
+    """Phrase de la dernière sortie, avec et sans l'option « sans nouveau bloc »."""
+    acts = get_strava_activities_cached()
+    if not acts: return None
+    last = acts[-1]
+    data = _activities_data('all', 'all', grid)
+    a = _sig_line(acts, data, grid, last['id'], False)
+    b = a or _sig_line(acts, data, grid, last['id'], True)
+    try:
+        age = (_today_paris() - datetime.strptime(last['start_date_local'][:10], '%Y-%m-%d').date()).days
+    except ValueError:
+        age = 99
+    return {'line': a and a['line'], 'line_all': b and b['line'], 'kind': a and a['kind'], 'text': a and a['text'],
+            'recent': age <= SIG_CARD_DAYS}
+
+@app.route('/api/signature', methods=['GET', 'POST'])
+def api_signature():
+    if not session.get('access_token'): return jsonify({"error": "Login required"}), 401
+    if not sig_available(): return jsonify({"error": "Introuvable"}), 404
+    aid = session.get('athlete_id')
+    if request.method == 'POST':
+        if not _csrf_ok(request.headers.get('X-CSRF')): abort(400)
+        body = request.get_json(silent=True) or {}
+        p = _sig_prefs(aid)
+        if p is None: return jsonify({"error": "Signature indisponible pour le moment."}), 503
+        on = p['on'] if body.get('on') is None else bool(body.get('on'))
+        all_too = p['all'] if body.get('all') is None else bool(body.get('all'))
+        if on and not p['write']:
+            # Écriture pas encore accordée : passage par Strava (le choix « sans nouveau bloc » est gardé pour le retour)
+            return jsonify({"autoriser": "/signature/autoriser?" + urlencode({'csrf': session['csrf'], 'all': int(all_too)})})
+        try:
+            with _engine().begin() as conn:
+                conn.execute(text("""UPDATE strava_users SET sig_all = :al,
+                                       sig_since = CASE WHEN :on AND NOT sig_on THEN NOW() ELSE sig_since END, sig_on = :on
+                                     WHERE athlete_id = :a"""), {"on": on, "al": all_too, "a": aid})
+        except Exception as e:
+            print(f"Signature, réglage : {e}")
+            return jsonify({"error": "Réglage impossible pour le moment."}), 500
+        p.update(on=on, all=all_too)
+        _sig_session(p)
+        return jsonify({"on": on, "all": all_too, "write": p['write']})
+    p = _sig_prefs(aid)
+    _sig_session(p)
+    out = {"on": bool(p and p['on']), "all": bool(p and p['all']), "write": bool(p and p['write']), "missing": p is None}
+    if request.args.get('apercu') and p is not None:
+        try:
+            out["preview"] = _sig_preview(_sig_grid())
+        except StravaAuthError:
+            raise
+        except Exception as e:
+            print(f"Signature, aperçu : {e}")
+            out["preview"] = None
+    return jsonify(out)
+
+@app.route('/signature/autoriser')
+def signature_autoriser():
+    """Demande à Strava le droit d'écrire la ligne (en plus de la lecture). Lien venant du menu ou de la carte."""
+    if 'access_token' not in session: return redirect(url_for('login_page'))
+    if not sig_available() or not _csrf_ok(request.args.get('csrf')): abort(400)
+    session['sig_pending'] = {'all': request.args.get('all') == '1'}
+    state = secrets.token_urlsafe(16)
+    session['oauth_state'] = state
+    params = {'client_id': CLIENT_ID, 'response_type': 'code', 'redirect_uri': REDIRECT_URI,
+              'approval_prompt': 'auto', 'scope': SIG_SCOPE, 'state': state}
+    return redirect("https://www.strava.com/oauth/authorize?" + urlencode(params))
+
+def _sig_callback(data, granted, pending):
+    """Retour de Strava après la demande d'écriture."""
+    aid = (data.get('athlete') or {}).get('id')
+    if not aid or str(aid) != str(session.get('athlete_id')):
+        return redirect('/?signature=compte')   # autre compte Strava que celui connecté : rien n'est changé
+    if 'activity:write' not in granted:
+        return redirect('/?signature=refus')
+    session['access_token'] = data.get('access_token')
+    session['refresh_token'] = data.get('refresh_token')
+    session['expires_at'] = data.get('expires_at', 0)
+    try:
+        with _engine().begin() as conn:
+            conn.execute(text("""UPDATE strava_users SET access_token = :t, refresh_token = :r, sig_write = TRUE,
+                                   sig_since = CASE WHEN sig_on THEN sig_since ELSE NOW() END, sig_on = TRUE, sig_all = :al
+                                 WHERE athlete_id = :a"""),
+                         {"t": data.get('access_token'), "r": data.get('refresh_token'), "al": bool(pending.get('all')), "a": aid})
+    except Exception as e:
+        print(f"Signature, activation : {e}")
+        return redirect('/?signature=erreur')
+    session['sig'] = {'on': True, 'write': True, 'missing': False}
+    return redirect('/?signature=ok')
+
+@app.route('/api/signature/run', methods=['POST'])
+def api_signature_run():
+    """Appelé par la carte une fois chargée : signe les nouvelles sorties pas encore traitées (2 au plus par appel)."""
+    if not session.get('access_token'): return jsonify({"error": "Login required"}), 401
+    if not _csrf_ok(request.headers.get('X-CSRF')): abort(400)
+    if not sig_available(): return jsonify({"done": 0})
+    aid = session.get('athlete_id')
+    p = _sig_prefs(aid)
+    if not (p and p['on'] and p['since']): return jsonify({"done": 0})
+    if not p['write']: return jsonify({"done": 0, "autoriser": True})
+    # Historique pas encore lu en entier : un bloc « nouveau » pourrait déjà avoir été vu. On attend.
+    if _hist_pending() or not _quota_ok(): return jsonify({"done": 0, "plus_tard": True})
+    since = max(int(p['since'].timestamp()), int(time.time()) - SIG_MAX_AGE_DAYS * 86400)
+    try:
+        with _engine().begin() as conn:
+            conn.execute(text("DELETE FROM signature_sorties WHERE athlete_id = :a AND created_at < NOW() - make_interval(days => :d)"),
+                         {"a": aid, "d": SIG_KEEP_DAYS})
+            todo = [r.activity_id for r in conn.execute(text("""
+                SELECT a.activity_id FROM activities a
+                WHERE a.athlete_id = :a AND a.start_epoch >= :s
+                  AND NOT EXISTS (SELECT 1 FROM signature_sorties s WHERE s.activity_id = a.activity_id)
+                ORDER BY a.start_epoch LIMIT :n"""), {"a": aid, "s": since, "n": SIG_PER_CALL + 1})]
+    except Exception as e:
+        print(f"Signature, sorties à traiter : {e}")
+        return jsonify({"done": 0})
+    if not todo: return jsonify({"done": 0})
+    acts = get_strava_activities_cached()
+    grid = _sig_grid()
+    data = _activities_data('all', 'all', grid)
+    token = _valid_token()
+    done, lines = 0, []
+    for act_id in todo[:SIG_PER_CALL]:
+        # Réservation d'abord : deux onglets ouverts ne signent jamais deux fois la même sortie
+        with _engine().begin() as conn:
+            got = conn.execute(text("""INSERT INTO signature_sorties (activity_id, athlete_id, statut) VALUES (:i, :a, 'en_cours')
+                                       ON CONFLICT (activity_id) DO NOTHING RETURNING activity_id"""), {"i": str(act_id), "a": aid}).fetchone()
+        if not got: continue
+        try:
+            sig = _sig_line(acts, data, grid, act_id, p['all'])
+        except Exception as e:
+            print(f"Signature, calcul {act_id} : {e}")
+            sig, status = None, 'erreur'
+        else:
+            status = 'rien' if sig is None else _sig_write(token, act_id, sig['line'])
+        with _engine().begin() as conn:
+            if status in ('erreur', 'auth', 'droits'):
+                conn.execute(text("DELETE FROM signature_sorties WHERE activity_id = :i"), {"i": str(act_id)})   # réessayé plus tard
+            else:
+                conn.execute(text("UPDATE signature_sorties SET statut = :s WHERE activity_id = :i"), {"s": status, "i": str(act_id)})
+            if status == 'droits':
+                conn.execute(text("UPDATE strava_users SET sig_write = FALSE WHERE athlete_id = :a"), {"a": aid})
+        if status == 'droits':
+            p['write'] = False
+            _sig_session(p)
+            return jsonify({"done": done, "autoriser": True})
+        if status == 'auth': raise StravaAuthError()
+        if status == 'erreur': break
+        if status == 'ok':
+            done += 1
+            lines.append(sig['text'])
+    return jsonify({"done": done, "lignes": lines, "more": len(todo) > SIG_PER_CALL})
 
 
 @app.errorhandler(404)

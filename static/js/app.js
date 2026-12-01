@@ -434,3 +434,130 @@
     });
   })).observe(document.body, { subtree: true, childList: true, characterData: true });
 })();
+
+/* ============================================================
+   Signature Strava (v61) : réglage (menu), carte de découverte et ajout de la ligne après le chargement de la carte.
+   La ligne n'est ajoutée que si l'utilisateur l'a activée. Le serveur décide de tout (sorties concernées, phrase).
+   ============================================================ */
+(() => {
+  const U = window.Unlock, C = window.UNLOCK_CONFIG || {};
+  if (!C.sig) return;
+  const S = C.sig, $ = (id) => document.getElementById(id);
+  const store = {
+    get() { try { return JSON.parse(localStorage.getItem('unlock.sigcard') || '{}'); } catch (e) { return {}; } },
+    set(v) { try { localStorage.setItem('unlock.sigcard', JSON.stringify(Object.assign(this.get(), v))); } catch (e) { /* stockage bloqué */ } },
+  };
+  // L'adresse du site ne se coupe jamais en fin de ligne (« unlock- / app.fr »)
+  const lineHTML = (t) => U.esc(t).replace(/unlock-app\.fr$/, '<span style="white-space:nowrap">unlock-app.fr</span>');
+  const grid = () => { const g = $('grid-select'); return g && g.value ? g.value : '250'; };
+  async function post(url, body) {
+    const r = await fetch(url, { method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF': C.csrf || '' }, body: JSON.stringify(body || {}) });
+    if (r.status === 401) { window.location.href = '/login'; throw new Error('auth'); }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  }
+
+  /* Retour de Strava après la demande d'accord */
+  const q = new URLSearchParams(location.search), ret = q.get('signature');
+  if (ret) {
+    const msg = { ok: ['Signature activée. Vos prochaines sorties auront leur ligne Unlock.', 'check'],
+      refus: ["Strava n'a pas donné l'accès en écriture. La signature reste désactivée.", 'info'],
+      compte: ["Ce n'est pas le compte Strava connecté à Unlock. Rien n'a changé.", 'alert'],
+      erreur: ["L'activation n'a pas abouti. Réessayez dans un instant.", 'alert'] }[ret];
+    if (msg) setTimeout(() => U.toast(msg[0], msg[1], 5200), 400);
+    if (ret === 'ok') U.track('signature_reglage', { d: 'activee' });
+    q.delete('signature');
+    history.replaceState(null, '', location.pathname + (q.toString() ? '?' + q : '') + location.hash);
+  }
+
+  /* ---------- Réglage (fenêtre du menu) ---------- */
+  let state = { on: S.on && S.write, all: false, write: S.write, preview: undefined };
+  function paint() {
+    const on = $('sig-on'), all = $('sig-all'); if (!on) return;
+    const active = state.on && state.write;
+    on.checked = active; all.checked = state.all; all.disabled = !active;
+    $('sig-all-row').classList.toggle('is-off', !active);
+    $('sig-on-sub').hidden = state.write;
+    $('sig-renew').hidden = !(state.on && !state.write);
+    const sub = $('sig-menu-sub'); if (sub) sub.textContent = state.on ? (state.write ? 'Activée' : 'Accès Strava à renouveler') : 'Désactivée';
+    const box = $('sig-prev'), p = state.preview;
+    let txt, empty = true;
+    if (p === undefined) txt = 'Calcul de l’aperçu…';
+    else if (p === null) txt = 'Aperçu indisponible pour le moment.';
+    else if (state.all && p.line_all) { txt = p.line_all; empty = false; }
+    else if (p.line) { txt = p.line; empty = false; }
+    else txt = 'Votre dernière sortie n’a pas de nouveau bloc. Rien ne serait ajouté.';
+    box.innerHTML = empty ? U.esc(txt) : lineHTML(txt); box.parentElement.classList.toggle('is-empty', empty);
+  }
+  async function loadState() {
+    try {
+      const r = await U.getJSON(`/api/signature?apercu=1&grid=${encodeURIComponent(grid())}`);
+      state = { on: r.on, all: r.all, write: r.write, preview: r.missing ? null : (r.preview === undefined ? null : r.preview) };
+    } catch (e) { state.preview = null; }
+    paint();
+  }
+  async function save(body, row) {
+    row && row.classList.add('is-busy');
+    try {
+      const r = await post('/api/signature', body);
+      if (r.autoriser) { U.toast('Ouverture de Strava…', 'external'); window.location.href = r.autoriser; return; }
+      if (r.error) throw new Error(r.error);
+      Object.assign(state, { on: r.on, all: r.all, write: r.write });
+      U.track('signature_reglage', { d: body.on === false ? 'desactivee' : body.on ? 'activee' : (r.all ? 'tout_oui' : 'tout_non') });
+      if (body.on === false) U.toast('Signature désactivée. Rien ne sera ajouté à vos prochaines sorties.');
+      else if (body.on) U.toast('Signature activée', 'check');
+    } catch (e) {
+      if (e.message !== 'auth') U.toast('Réglage impossible pour le moment. Réessayez dans un instant.', 'alert');
+    } finally { row && row.classList.remove('is-busy'); paint(); }
+  }
+  document.addEventListener('click', (e) => { if (e.target.closest('[data-sheet-open="sheet-sig"]')) { paint(); loadState(); } });
+  document.addEventListener('change', (e) => {
+    if (e.target.id === 'sig-on') save({ on: e.target.checked, all: state.all }, $('sig-on-row'));
+    if (e.target.id === 'sig-all') { state.all = e.target.checked; paint(); save({ all: e.target.checked }, $('sig-all-row')); }
+  });
+
+  /* ---------- Après le chargement de la carte ---------- */
+  async function run(n) {
+    try {
+      const r = await post('/api/signature/run', { grid: +grid() });
+      if (r.autoriser) { state.write = false; paint(); return; }
+      if (r.done) U.toast(r.done > 1 ? `Ligne Unlock ajoutée à ${r.done} sorties Strava` : 'Ligne Unlock ajoutée à votre sortie Strava', 'check', 4200);
+      if (r.more && n < 3) setTimeout(() => run(n + 1), 1500);
+    } catch (e) { /* réessayé au prochain chargement */ }
+  }
+  function card(p) {
+    const map = $('mapview'); if (!map || document.querySelector('.sigcard')) return;
+    const el = document.createElement('div');
+    el.className = 'sigcard'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-labelledby', 'sigcard-t');
+    el.innerHTML = `<div class="sigcard__top"><span class="sigcard__ic">${U.icon('unlock')}</span>
+      <div style="min-width:0"><div class="sigcard__t" id="sigcard-t">${U.esc(p.text)}</div>
+      <div class="sigcard__s">Partager ça avec vos abonnés Strava ?</div></div></div>
+      <div class="sigcard__line">${lineHTML(p.line)}</div>
+      <div class="sigcard__btns"><button type="button" class="btn btn--ghost" data-k="later">Plus tard</button>
+      <button type="button" class="btn btn--primary" data-k="go">Activer</button></div>`;
+    const close = (k) => { store.set({ snooze: Date.now() }); el.remove(); U.track('signature_carte', { d: k }); };
+    el.addEventListener('click', (e) => {
+      const b = e.target.closest('button'); if (!b) return;
+      if (b.dataset.k === 'go') { U.track('signature_carte', { d: 'activer' }); store.set({ snooze: Date.now() }); el.remove(); save({ on: true, all: false }); }
+      else close(b.dataset.k);
+    });
+    map.appendChild(el);
+    U.track('signature_carte', { d: 'vue' });
+  }
+  async function discover() {
+    const st = store.get(), now = Date.now();
+    if (st.snooze && now - st.snooze < 30 * 864e5) return;      // « Plus tard » : pas avant 30 jours
+    if (st.checked && now - st.checked < 6 * 36e5) return;      // au plus une vérification toutes les 6 h
+    store.set({ checked: now });
+    try {
+      const r = await U.getJSON(`/api/signature?apercu=1&grid=${encodeURIComponent(grid())}`);
+      const p = r.preview;
+      if (!r.on && p && p.recent && p.line && ['dep', 'commune', 'cap'].includes(p.kind)) card(p);
+    } catch (e) { /* rien à montrer */ }
+  }
+  U.signatureAfterMap = function () {
+    if (state.on && state.write) run(0);
+    else if (!state.on) setTimeout(discover, 3600);   // après le message « commune la plus explorée »
+  };
+})();

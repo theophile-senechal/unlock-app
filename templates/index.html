@@ -427,6 +427,8 @@
       // Les filtres gardent la vue actuelle ; on ne recadre qu'au premier chargement
       fitPending = firstLoad;
       renderStats(); render();
+      // Signature Strava : ajoute la ligne aux nouvelles sorties (si activée), sinon propose l'option après une sortie marquante
+      if (wasFirst && Unlock.signatureAfterMap) Unlock.signatureAfterMap();
     } catch (err) {
       if (err.message !== 'auth') Unlock.toast('Impossible de charger vos activités. Vérifiez votre connexion puis réessayez.');
       console.error(err);

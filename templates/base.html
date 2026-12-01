@@ -122,12 +122,13 @@
         <span class="idline__txt">Identifiant Strava <b class="num" id="my-athlete-id">{{ my_athlete_id }}</b></span>
         <button type="button" class="idline__copy" data-copy="{{ my_athlete_id }}" aria-label="Copier l'identifiant Strava">{{ icon('copy') }}Copier</button>
       </li>{% endif %}
+      {% if sig %}<li><button type="button" class="menu-item" data-sheet-open="sheet-sig">{{ icon('unlock') }}<span>Signature Strava<small id="sig-menu-sub">{{ ('Activée' if sig.write else 'Accès Strava à renouveler') if sig.on else 'Désactivée' }}</small></span>{{ icon('chev', 'i menu-item__chev') }}</button></li>{% endif %}
       <li><form class="menu-form" method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf_token }}"><button type="submit" class="menu-item" data-track="deconnexion_clic">{{ icon('logout') }}<span>Se déconnecter<small>Révoque l'accès Strava sur cet appareil</small></span>{{ icon('chev', 'i menu-item__chev') }}</button></form></li>
       <li><button type="button" class="menu-item menu-item--danger" data-sheet-open="sheet-delete">{{ icon('trash') }}<span>Supprimer mes données<small>Déconnecte Strava et efface tout</small></span>{{ icon('chev', 'i menu-item__chev') }}</button></li>
     </ul>
-    <div class="menu-foot">{{ ui.footer_links() }}{{ ui.strava_powered() }}</div>
     </div>
     </div>
+    <div class="menu-foot"><nav class="menu-foot__links" aria-label="Informations légales">{{ ui.footer_links() }}</nav>{{ ui.strava_powered() }}</div>
   </div>
 </div>
 
@@ -146,6 +147,29 @@
     </div>
   </div>
 </div>
+
+{% if sig %}
+<div class="sheet" id="sheet-sig" aria-hidden="true">
+  <div class="sheet__backdrop" data-sheet-close></div>
+  <div class="sheet__panel" role="dialog" aria-modal="true" aria-labelledby="sig-title">
+    <div class="sheet__grip"></div>
+    <div class="sheet__head">
+      <h2 class="sheet__title" id="sig-title">Signature Strava</h2>
+      <button type="button" class="iconbtn" data-sheet-close aria-label="Fermer">{{ icon('x') }}</button>
+    </div>
+    <div class="sheet__body sig">
+      <p class="sig__lead">Ajoutez une ligne Unlock à la description de vos nouvelles sorties. Vos abonnés voient votre progression.</p>
+      <div class="switches">
+        <label class="switch" id="sig-on-row"><span>Ajouter une ligne à mes nouvelles sorties<small id="sig-on-sub" {% if sig.write %}hidden{% endif %}>Strava vous demandera votre accord</small></span><input type="checkbox" id="sig-on" {% if sig.on and sig.write %}checked{% endif %}><span class="switch__ui" aria-hidden="true"></span></label>
+        <label class="switch{% if not (sig.on and sig.write) %} is-off{% endif %}" id="sig-all-row"><span>Aussi sur les sorties sans nouveau bloc<small>Sinon, rien n'est ajouté</small></span><input type="checkbox" id="sig-all" {% if not (sig.on and sig.write) %}disabled{% endif %}><span class="switch__ui" aria-hidden="true"></span></label>
+      </div>
+      <p class="sig__warn" id="sig-renew" {% if not (sig.on and not sig.write) %}hidden{% endif %}>L'accès accordé par Strava a changé depuis votre dernière connexion. Réactivez la signature pour le renouveler.</p>
+      <div class="sig-prev is-empty"><span class="sig-prev__k">Aperçu avec votre dernière sortie</span><span id="sig-prev">Calcul de l'aperçu…</span></div>
+      <p class="sig-note">Seules les sorties faites après l'activation sont concernées. La ligne s'ajoute sous votre texte sans le modifier. Vous pouvez la supprimer sur Strava à tout moment. Elle peut citer une commune masquée par vos zones de confidentialité.</p>
+    </div>
+  </div>
+</div>
+{% endif %}
 {% endif %}
 
 {% if cgu_needed %}
@@ -228,7 +252,7 @@
 </div>
 
 <script>window.UNLOCK_ICONS = {{ icons_json | safe }};</script>
-<script>window.UNLOCK_CONFIG = {{ {'cartoKey': carto_key, 'sync': sync_state, 'hist': hist_pending, 'csrf': csrf_token if session_user else ''} | tojson }};</script>
+<script>window.UNLOCK_CONFIG = {{ {'cartoKey': carto_key, 'sync': sync_state, 'hist': hist_pending, 'csrf': csrf_token if session_user else '', 'sig': sig} | tojson }};</script>
 {% if suivi %}<script>window.UNLOCK_TRACK = {{ {'csrf': csrf_token} | tojson }};</script>{% endif %}
 <script src="{{ url_for('static', filename='js/app.js') }}?v={{ asset_v }}"></script>
 {% if suivi %}<script src="{{ url_for('static', filename='js/track.js') }}?v={{ asset_v }}"></script>{% endif %}
