@@ -102,6 +102,16 @@
   @media (min-width: 900px) and (max-height: 680px) {
     .login__lead { display: none; }
   }
+  /* Jamais de barre de défilement visible sur PC (la colonne reste défilable au besoin) */
+  @media (min-width: 900px) {
+    .login__content { scrollbar-width: none; }
+    .login__content::-webkit-scrollbar { display: none; }
+  }
+  /* Message affiché (déconnexion, erreur) : on retire le texte d'intro pour garder tout visible */
+  @media (min-width: 900px) and (max-height: 1000px) {
+    .login__content:has(> .notice) .login__lead { display: none; }
+    .login__content:has(> .notice) .how small { display: none; }
+  }
   @media (max-width: 899px) and (orientation: landscape) and (max-height: 500px) {
     .login { grid-template-rows: none; grid-template-columns: 38% 1fr; }
     .login__art { position: sticky; top: 0; height: 100dvh; }
