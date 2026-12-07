@@ -60,7 +60,7 @@ LINKEDIN_URL = 'https://www.linkedin.com/in/th%C3%A9ophile-s%C3%A9n%C3%A9chal-51
 # Dons (facultatif) : lien de la page Ko-fi. Vide = rien ne s'affiche dans l'app.
 KOFI_URL = os.getenv('KOFI_URL', '').strip()
 if KOFI_URL and not KOFI_URL.startswith('https://'): KOFI_URL = ''
-ASSET_VERSION = '2026.12.01d'
+ASSET_VERSION = '2026.12.03a'
 
 # Utilisateurs actifs = au moins une connexion sur cette période (affiché sur la page de connexion)
 ACTIVE_WINDOW_DAYS = 31
@@ -97,7 +97,7 @@ NAV_ITEMS = [
 ]
 
 # Version des CGU et de la politique de confidentialité : la changer redemande l'accord de chacun
-CGU_VERSION = '2026-11-02'
+CGU_VERSION = '2026-12-07'
 _LEGAL_PATHS = ('/cgu', '/confidentialite', '/mentions-legales', '/conditions/accepter', '/logout', '/delete-account')
 
 def _save_cgu(athlete_id):
@@ -191,7 +191,7 @@ def inject_globals():
         'session_user': 'access_token' in session,
         'csrf_token': session['csrf'],
         'site_owner': SITE_OWNER,
-        'legal_updated': '1er décembre 2026',
+        'legal_updated': '7 décembre 2026',
         'inactive_days': INACTIVE_DAYS,
         'is_admin': is_admin(),
         'carto_key': os.getenv('CARTO_API_KEY', ''),
@@ -965,13 +965,7 @@ def callback():
             session['suivi_off'] = _usage_refus(athlete_id)
             if session.get('cgu') == CGU_VERSION: _save_cgu(athlete_id)
             session['name_at'] = time.time()
-            # Connexion classique (lecture seule) : l'écriture de la signature n'est plus accordée, la ligne du menu le dira
-            if 'activity:write' not in granted:
-                try:
-                    with _engine().begin() as conn:
-                        conn.execute(text("UPDATE strava_users SET sig_write = FALSE WHERE athlete_id = :a AND sig_write"), {"a": athlete_id})
-                except Exception:
-                    pass   # migration de la signature pas encore faite
+            # La signature a son propre jeton (voir _sig_token) : une connexion ici ou sur un autre appareil ne la coupe pas
             session.pop('sig', None)
             try:
                 with _engine().begin() as conn:
@@ -3964,8 +3958,8 @@ def _sig_prefs(aid):
     """Réglages enregistrés. None si la migration n'est pas faite."""
     try:
         with _engine().connect() as conn:
-            r = conn.execute(text("SELECT sig_on, sig_all, sig_write, sig_since FROM strava_users WHERE athlete_id = :a"),
-                             {"a": aid}).fetchone()
+            r = conn.execute(text("""SELECT sig_on, sig_all, sig_write AND sig_refresh IS NOT NULL AS sig_write, sig_since
+                                     FROM strava_users WHERE athlete_id = :a"""), {"a": aid}).fetchone()
     except Exception as e:
         print(f"Signature (migration 2026-12-01_signature.sql faite ?) : {e}")
         return None
@@ -3973,13 +3967,39 @@ def _sig_prefs(aid):
     return {'on': bool(r.sig_on), 'all': bool(r.sig_all), 'write': bool(r.sig_write), 'since': r.sig_since}
 
 def _sig_session(p):
-    session['sig'] = {'on': bool(p and p['on']), 'write': bool(p and p['write']), 'missing': p is None}
+    session['sig'] = {'on': bool(p and p['on']), 'write': bool(p and p['write']), 'missing': p is None, 't': int(time.time())}
     return session['sig']
 
 def sig_menu():
     """Ligne « Signature Strava » du menu (lue une fois par session, puis à chaque réglage)."""
     if not sig_available(): return None
-    return session.get('sig') or _sig_session(_sig_prefs(session.get('athlete_id')))
+    s = session.get('sig')
+    if s and time.time() - s.get('t', 0) < 60: return s   # relu au plus toutes les minutes (réglage changé sur un autre appareil)
+    return _sig_session(_sig_prefs(session.get('athlete_id')))
+
+class _SigNetwork(Exception):
+    pass
+
+def _sig_token(aid):
+    """Jeton propre à la signature, obtenu quand l'utilisateur a accordé l'écriture.
+    Indépendant des jetons de connexion : se connecter sur un autre appareil (ou l'appli installée, qui a sa propre session)
+    donne un jeton en lecture seule, qui ne doit pas couper la signature. None si Strava a retiré l'accès."""
+    with _engine().connect() as conn:
+        r = conn.execute(text("SELECT sig_token, sig_refresh, sig_expires FROM strava_users WHERE athlete_id = :a"), {"a": aid}).fetchone()
+    if not r or not r.sig_refresh: return None
+    if r.sig_token and (r.sig_expires or 0) > time.time() + 300: return r.sig_token
+    try:
+        res = requests.post("https://www.strava.com/oauth/token", data={
+            'client_id': CLIENT_ID, 'client_secret': CLIENT_SECRET, 'grant_type': 'refresh_token', 'refresh_token': r.sig_refresh}, timeout=8)
+    except Exception:
+        raise _SigNetwork()
+    if res.status_code in (400, 401): return None
+    if res.status_code != 200: raise _SigNetwork()
+    d = res.json()
+    with _engine().begin() as conn:
+        conn.execute(text("UPDATE strava_users SET sig_token = :t, sig_refresh = :r, sig_expires = :e WHERE athlete_id = :a"),
+                     {"t": d['access_token'], "r": d.get('refresh_token', r.sig_refresh), "e": int(d.get('expires_at', 0)), "a": aid})
+    return d['access_token']
 
 def _sig_write(token, act_id, line):
     """Ajoute la ligne sous la description. Renvoie 'ok', 'deja', 'privee', 'absente', 'droits', 'auth' ou 'erreur'."""
@@ -4084,19 +4104,17 @@ def _sig_callback(data, granted, pending):
         return redirect('/?signature=compte')   # autre compte Strava que celui connecté : rien n'est changé
     if 'activity:write' not in granted:
         return redirect('/?signature=refus')
-    session['access_token'] = data.get('access_token')
-    session['refresh_token'] = data.get('refresh_token')
-    session['expires_at'] = data.get('expires_at', 0)
     try:
         with _engine().begin() as conn:
-            conn.execute(text("""UPDATE strava_users SET access_token = :t, refresh_token = :r, sig_write = TRUE,
+            conn.execute(text("""UPDATE strava_users SET sig_token = :t, sig_refresh = :r, sig_expires = :e, sig_write = TRUE,
                                    sig_since = CASE WHEN sig_on THEN sig_since ELSE NOW() END, sig_on = TRUE, sig_all = :al
                                  WHERE athlete_id = :a"""),
-                         {"t": data.get('access_token'), "r": data.get('refresh_token'), "al": bool(pending.get('all')), "a": aid})
+                         {"t": data.get('access_token'), "r": data.get('refresh_token'), "e": int(data.get('expires_at') or 0),
+                          "al": bool(pending.get('all')), "a": aid})
     except Exception as e:
         print(f"Signature, activation : {e}")
         return redirect('/?signature=erreur')
-    session['sig'] = {'on': True, 'write': True, 'missing': False}
+    session.pop('sig', None)
     return redirect('/?signature=ok')
 
 @app.route('/api/signature/run', methods=['POST'])
@@ -4104,13 +4122,16 @@ def api_signature_run():
     """Appelé par la carte une fois chargée : signe les nouvelles sorties pas encore traitées (2 au plus par appel)."""
     if not session.get('access_token'): return jsonify({"error": "Login required"}), 401
     if not _csrf_ok(request.headers.get('X-CSRF')): abort(400)
-    if not sig_available(): return jsonify({"done": 0})
+    if not sig_available(): return jsonify({"done": 0, "on": False})
     aid = session.get('athlete_id')
     p = _sig_prefs(aid)
-    if not (p and p['on'] and p['since']): return jsonify({"done": 0})
-    if not p['write']: return jsonify({"done": 0, "autoriser": True})
+    _sig_session(p)
+    def out(**k):   # l'état réel est renvoyé à chaque fois : la carte ne se fie pas à un état gardé sur l'appareil
+        return jsonify({"on": bool(p and p['on']), "write": bool(p and p['write']), "all": bool(p and p['all']), **k})
+    if not (p and p['on'] and p['since']): return out(done=0)
+    if not p['write']: return out(done=0, autoriser=True)
     # Historique pas encore lu en entier : un bloc « nouveau » pourrait déjà avoir été vu. On attend.
-    if _hist_pending() or not _quota_ok(): return jsonify({"done": 0, "plus_tard": True})
+    if _hist_pending() or not _quota_ok(): return out(done=0, plus_tard=True)
     since = max(int(p['since'].timestamp()), int(time.time()) - SIG_MAX_AGE_DAYS * 86400)
     try:
         with _engine().begin() as conn:
@@ -4123,12 +4144,21 @@ def api_signature_run():
                 ORDER BY a.start_epoch LIMIT :n"""), {"a": aid, "s": since, "n": SIG_PER_CALL + 1})]
     except Exception as e:
         print(f"Signature, sorties à traiter : {e}")
-        return jsonify({"done": 0})
-    if not todo: return jsonify({"done": 0})
+        return out(done=0)
+    if not todo: return out(done=0)
+    try:
+        token = _sig_token(aid)
+    except _SigNetwork:
+        return out(done=0, plus_tard=True)
+    if not token:   # Strava a retiré l'accès en écriture (révoqué depuis les réglages Strava)
+        with _engine().begin() as conn:
+            conn.execute(text("UPDATE strava_users SET sig_write = FALSE WHERE athlete_id = :a"), {"a": aid})
+        p['write'] = False
+        _sig_session(p)
+        return out(done=0, autoriser=True)
     acts = get_strava_activities_cached()
     grid = _sig_grid()
     data = _activities_data('all', 'all', grid)
-    token = _valid_token()
     done, lines = 0, []
     for act_id in todo[:SIG_PER_CALL]:
         # Réservation d'abord : deux onglets ouverts ne signent jamais deux fois la même sortie
@@ -4143,8 +4173,9 @@ def api_signature_run():
             sig, status = None, 'erreur'
         else:
             status = 'rien' if sig is None else _sig_write(token, act_id, sig['line'])
+            if status == 'auth': status = 'droits'   # jeton de la signature refusé : accès retiré, jamais une déconnexion
         with _engine().begin() as conn:
-            if status in ('erreur', 'auth', 'droits'):
+            if status in ('erreur', 'droits'):
                 conn.execute(text("DELETE FROM signature_sorties WHERE activity_id = :i"), {"i": str(act_id)})   # réessayé plus tard
             else:
                 conn.execute(text("UPDATE signature_sorties SET statut = :s WHERE activity_id = :i"), {"s": status, "i": str(act_id)})
@@ -4153,13 +4184,12 @@ def api_signature_run():
         if status == 'droits':
             p['write'] = False
             _sig_session(p)
-            return jsonify({"done": done, "autoriser": True})
-        if status == 'auth': raise StravaAuthError()
+            return out(done=done, autoriser=True)
         if status == 'erreur': break
         if status == 'ok':
             done += 1
             lines.append(sig['text'])
-    return jsonify({"done": done, "lignes": lines, "more": len(todo) > SIG_PER_CALL})
+    return out(done=done, lignes=lines, more=len(todo) > SIG_PER_CALL)
 
 
 @app.errorhandler(404)

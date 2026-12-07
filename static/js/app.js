@@ -472,11 +472,14 @@
   }
 
   /* ---------- Réglage (fenêtre du menu) ---------- */
-  let state = { on: S.on && S.write, all: false, write: S.write, preview: undefined };
+  // État réel relu sur le serveur à chaque ouverture et à chaque chargement de la carte (jamais celui gardé sur l'appareil)
+  let state = { on: S.on, all: false, write: S.write, preview: undefined }, loaded = false;
+  const sync = (r) => { if (r && 'on' in r) Object.assign(state, { on: !!r.on, write: !!r.write, all: !!r.all }); };
   function paint() {
     const on = $('sig-on'), all = $('sig-all'); if (!on) return;
     const active = state.on && state.write;
-    on.checked = active; all.checked = state.all; all.disabled = !active;
+    on.checked = active; all.checked = state.all;
+    on.disabled = !loaded; all.disabled = !loaded || !active;   // pas de clic avant de connaître les vrais réglages
     $('sig-all-row').classList.toggle('is-off', !active);
     $('sig-on-sub').hidden = state.write;
     $('sig-renew').hidden = !(state.on && !state.write);
@@ -491,9 +494,11 @@
     box.innerHTML = empty ? U.esc(txt) : lineHTML(txt); box.parentElement.classList.toggle('is-empty', empty);
   }
   async function loadState() {
+    loaded = false; paint();
     try {
       const r = await U.getJSON(`/api/signature?apercu=1&grid=${encodeURIComponent(grid())}`);
       state = { on: r.on, all: r.all, write: r.write, preview: r.missing ? null : (r.preview === undefined ? null : r.preview) };
+      loaded = !r.missing;
     } catch (e) { state.preview = null; }
     paint();
   }
@@ -513,7 +518,7 @@
   }
   document.addEventListener('click', (e) => { if (e.target.closest('[data-sheet-open="sheet-sig"]')) { paint(); loadState(); } });
   document.addEventListener('change', (e) => {
-    if (e.target.id === 'sig-on') save({ on: e.target.checked, all: state.all }, $('sig-on-row'));
+    if (e.target.id === 'sig-on') save({ on: e.target.checked }, $('sig-on-row'));
     if (e.target.id === 'sig-all') { state.all = e.target.checked; paint(); save({ all: e.target.checked }, $('sig-all-row')); }
   });
 
@@ -521,7 +526,9 @@
   async function run(n) {
     try {
       const r = await post('/api/signature/run', { grid: +grid() });
-      if (r.autoriser) { state.write = false; paint(); return; }
+      sync(r); paint();
+      if (!r.on) { if (n === 0) setTimeout(discover, 3600); return; }   // après le message « commune la plus explorée »
+      if (r.autoriser) return;
       if (r.done) U.toast(r.done > 1 ? `Ligne Unlock ajoutée à ${r.done} sorties Strava` : 'Ligne Unlock ajoutée à votre sortie Strava', 'check', 4200);
       if (r.more && n < 3) setTimeout(() => run(n + 1), 1500);
     } catch (e) { /* réessayé au prochain chargement */ }
@@ -539,7 +546,7 @@
     const close = (k) => { store.set({ snooze: Date.now() }); el.remove(); U.track('signature_carte', { d: k }); };
     el.addEventListener('click', (e) => {
       const b = e.target.closest('button'); if (!b) return;
-      if (b.dataset.k === 'go') { U.track('signature_carte', { d: 'activer' }); store.set({ snooze: Date.now() }); el.remove(); save({ on: true, all: false }); }
+      if (b.dataset.k === 'go') { U.track('signature_carte', { d: 'activer' }); store.set({ snooze: Date.now() }); el.remove(); save({ on: true }); }
       else close(b.dataset.k);
     });
     map.appendChild(el);
@@ -556,8 +563,5 @@
       if (!r.on && p && p.recent && p.line && ['dep', 'commune', 'cap'].includes(p.kind)) card(p);
     } catch (e) { /* rien à montrer */ }
   }
-  U.signatureAfterMap = function () {
-    if (state.on && state.write) run(0);
-    else if (!state.on) setTimeout(discover, 3600);   // après le message « commune la plus explorée »
-  };
+  U.signatureAfterMap = () => run(0);
 })();
