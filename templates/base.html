@@ -165,7 +165,7 @@
       </div>
       <p class="sig__warn" id="sig-renew" {% if not (sig.on and not sig.write) %}hidden{% endif %}>L'accès accordé par Strava a changé depuis votre dernière connexion. Réactivez la signature pour le renouveler.</p>
       <div class="sig-prev is-empty"><span class="sig-prev__k">Aperçu avec votre dernière sortie</span><span id="sig-prev">Calcul de l'aperçu…</span></div>
-      <p class="sig-note">Seules les sorties faites après l'activation sont concernées. La ligne s'ajoute sous votre texte sans le modifier. Vous pouvez la supprimer sur Strava à tout moment. Elle peut citer une commune masquée par vos zones de confidentialité.</p>
+      <p class="sig-note">Seules les sorties faites après l'activation sont concernées. {% if sig.auto %}La ligne arrive quelques minutes après l'envoi de la sortie sur Strava, sous votre texte et sans le modifier.{% else %}La ligne s'ajoute la prochaine fois que vous ouvrez Unlock, sous votre texte et sans le modifier.{% endif %} Vous pouvez la supprimer sur Strava à tout moment. Elle peut citer une commune masquée par vos zones de confidentialité.</p>
     </div>
   </div>
 </div>

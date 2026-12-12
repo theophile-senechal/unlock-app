@@ -2,6 +2,8 @@ import os
 import re
 import time
 import secrets
+import hmac
+import hashlib
 import requests
 from urllib.parse import urlencode
 import polyline
@@ -60,7 +62,7 @@ LINKEDIN_URL = 'https://www.linkedin.com/in/th%C3%A9ophile-s%C3%A9n%C3%A9chal-51
 # Dons (facultatif) : lien de la page Ko-fi. Vide = rien ne s'affiche dans l'app.
 KOFI_URL = os.getenv('KOFI_URL', '').strip()
 if KOFI_URL and not KOFI_URL.startswith('https://'): KOFI_URL = ''
-ASSET_VERSION = '2026.12.03a'
+ASSET_VERSION = '2026.12.12a'
 
 # Utilisateurs actifs = au moins une connexion sur cette période (affiché sur la page de connexion)
 ACTIVE_WINDOW_DAYS = 31
@@ -687,27 +689,31 @@ def api_historique():
     Réponse : done (tout est lu), paused (quota Strava à ménager : on reprendra plus tard), jusqu_a (mois atteint)."""
     if 'access_token' not in session: return jsonify({"error": "Non connecté"}), 401
     if not _csrf_ok(request.headers.get('X-CSRF')): abort(400)
+    return jsonify(_hist_chunk())
+
+def _hist_chunk():
+    """Un morceau d'historique ancien pour la personne de la session (route /api/historique, signature automatique)."""
     aid = session.get('athlete_id')
     before = _hist_pending()
     if not before:
-        return jsonify({"done": True})
+        return {"done": True}
     if not _quota_ok():
-        return jsonify({"done": False, "paused": True, "jusqu_a": _hist_label(before)})
+        return {"done": False, "paused": True, "jusqu_a": _hist_label(before)}
     cap_max = _history_cap()
     if not cap_max:   # base presque pleine : on garde seulement les sorties récentes
-        return jsonify({"done": False, "paused": True, "jusqu_a": _hist_label(before)})
+        return {"done": False, "paused": True, "jusqu_a": _hist_label(before)}
     token = _valid_token()
     info = {}
     acts = _fetch_strava(token, before=before, max_pages=HISTORY_PAGES_PER_CALL, info=info)
     if acts is None:
-        return jsonify({"done": False, "paused": True, "jusqu_a": _hist_label(before)})
+        return {"done": False, "paused": True, "jusqu_a": _hist_label(before)}
     capped = False
     with _engine().begin() as conn:
         # Cache encore valide (47 h) : sinon, la prochaine synchro complète repartira du récent
         fresh = conn.execute(text("""SELECT full_sync_at > NOW() - make_interval(hours => :h) FROM strava_users
                                      WHERE athlete_id = :a"""), {"h": DB_CACHE_MAX_AGE_HOURS, "a": aid}).scalar()
         if not fresh:
-            return jsonify({"done": False, "paused": True, "jusqu_a": _hist_label(before)})
+            return {"done": False, "paused": True, "jusqu_a": _hist_label(before)}
         have = conn.execute(text("SELECT COUNT(*) FROM activities WHERE athlete_id = :a"), {"a": aid}).scalar() or 0
         room = max(0, cap_max - have)
         if len(acts) > room:
@@ -725,8 +731,8 @@ def api_historique():
     if acts:
         session['hist_v'] = int(time.time() * 1000) % 10**9
         API_RESULT_CACHE.pop(_user_key(), None)
-    return jsonify({"done": nxt is None, "paused": False, "added": len(acts), "capped": capped,
-                    "jusqu_a": _hist_label(info.get('oldest') or before)})
+    return {"done": nxt is None, "paused": False, "added": len(acts), "capped": capped,
+                    "jusqu_a": _hist_label(info.get('oldest') or before)}
 
 @app.errorhandler(StravaAuthError)
 def strava_auth_error(e):
@@ -788,7 +794,7 @@ def active_users_count():
 USER_TABLES = (('usage_events', 'athlete_id'), ('usage_premieres', 'athlete_id'), ('usage_jours', 'athlete_id'),
                ('usage_sessions', 'athlete_id'), ('usage_profils', 'athlete_id'),
                ('devine_parties', 'athlete_id'), ('city_scores', 'athlete_id'), ('activities', 'athlete_id'), ('api_cache', 'athlete_id'),
-               ('signature_sorties', 'athlete_id'),
+               ('signature_sorties', 'athlete_id'), ('signature_file', 'athlete_id'),
                ('profiles', 'id'), ('strava_users', 'athlete_id'))
 
 def _delete_user_rows(athlete_id, raison='suppression'):
@@ -3960,11 +3966,16 @@ def _sig_prefs(aid):
         with _engine().connect() as conn:
             r = conn.execute(text("""SELECT sig_on, sig_all, sig_write AND sig_refresh IS NOT NULL AS sig_write, sig_since
                                      FROM strava_users WHERE athlete_id = :a"""), {"a": aid}).fetchone()
+            try:
+                grid = conn.execute(text("SELECT sig_grid FROM strava_users WHERE athlete_id = :a"), {"a": aid}).scalar()
+            except Exception:
+                grid = None   # migration 2026-12-12 pas encore faite
     except Exception as e:
         print(f"Signature (migration 2026-12-01_signature.sql faite ?) : {e}")
         return None
-    if not r: return {'on': False, 'all': False, 'write': False, 'since': None}
-    return {'on': bool(r.sig_on), 'all': bool(r.sig_all), 'write': bool(r.sig_write), 'since': r.sig_since}
+    if not r: return {'on': False, 'all': False, 'write': False, 'since': None, 'grid': None}
+    return {'on': bool(r.sig_on), 'all': bool(r.sig_all), 'write': bool(r.sig_write), 'since': r.sig_since,
+            'grid': grid if grid in ALLOWED_GRID_SIZES else None}
 
 def _sig_session(p):
     session['sig'] = {'on': bool(p and p['on']), 'write': bool(p and p['write']), 'missing': p is None, 't': int(time.time())}
@@ -3974,8 +3985,9 @@ def sig_menu():
     """Ligne « Signature Strava » du menu (lue une fois par session, puis à chaque réglage)."""
     if not sig_available(): return None
     s = session.get('sig')
-    if s and time.time() - s.get('t', 0) < 60: return s   # relu au plus toutes les minutes (réglage changé sur un autre appareil)
-    return _sig_session(_sig_prefs(session.get('athlete_id')))
+    if not (s and time.time() - s.get('t', 0) < 60):   # relu au plus toutes les minutes (réglage changé sur un autre appareil)
+        s = _sig_session(_sig_prefs(session.get('athlete_id')))
+    return {**s, 'auto': sig_auto()}
 
 class _SigNetwork(Exception):
     pass
@@ -4066,6 +4078,11 @@ def api_signature():
                 conn.execute(text("""UPDATE strava_users SET sig_all = :al,
                                        sig_since = CASE WHEN :on AND NOT sig_on THEN NOW() ELSE sig_since END, sig_on = :on
                                      WHERE athlete_id = :a"""), {"on": on, "al": all_too, "a": aid})
+                # Option « sans nouveau bloc » activée après coup : les sorties des 2 derniers jours laissées sans ligne
+                # (parce que l'option était coupée) sont reprises au prochain chargement de la carte
+                if all_too and not p['all']:
+                    conn.execute(text("""DELETE FROM signature_sorties WHERE athlete_id = :a AND statut = 'rien'
+                                          AND created_at > NOW() - INTERVAL '2 days'"""), {"a": aid})
         except Exception as e:
             print(f"Signature, réglage : {e}")
             return jsonify({"error": "Réglage impossible pour le moment."}), 500
@@ -4117,9 +4134,56 @@ def _sig_callback(data, granted, pending):
     session.pop('sig', None)
     return redirect('/?signature=ok')
 
+def _sig_todo(aid, since, n):
+    """Sorties à signer : commencées après l'activation, pas encore traitées, les plus anciennes d'abord."""
+    with _engine().begin() as conn:
+        conn.execute(text("DELETE FROM signature_sorties WHERE athlete_id = :a AND created_at < NOW() - make_interval(days => :d)"),
+                     {"a": aid, "d": SIG_KEEP_DAYS})
+        return [r.activity_id for r in conn.execute(text("""
+            SELECT a.activity_id FROM activities a
+            WHERE a.athlete_id = :a AND a.start_epoch >= :s
+              AND NOT EXISTS (SELECT 1 FROM signature_sorties s WHERE s.activity_id = a.activity_id)
+            ORDER BY a.start_epoch LIMIT :n"""), {"a": aid, "s": since, "n": n})]
+
+def _sig_since(p):
+    return max(int(p['since'].timestamp()), int(time.time()) - SIG_MAX_AGE_DAYS * 86400)
+
+def _sig_one(aid, act_id, acts, data, grid, token, all_too):
+    """Traite une sortie : réservation (jamais deux fois), phrase, écriture sur Strava, trace du résultat.
+    Renvoie (statut, phrase) ; statut parmi ok, rien, deja, privee, absente, droits, erreur, pris (déjà traitée ailleurs)."""
+    with _engine().begin() as conn:
+        got = conn.execute(text("""INSERT INTO signature_sorties (activity_id, athlete_id, statut) VALUES (:i, :a, 'en_cours')
+                                   ON CONFLICT (activity_id) DO NOTHING RETURNING activity_id"""), {"i": str(act_id), "a": aid}).fetchone()
+    if not got: return 'pris', None
+    try:
+        sig = _sig_line(acts, data, grid, act_id, all_too)
+    except Exception as e:
+        print(f"Signature, calcul {act_id} : {e}")
+        sig, status = None, 'erreur'
+    else:
+        status = 'rien' if sig is None else _sig_write(token, act_id, sig['line'])
+        if status == 'auth': status = 'droits'   # jeton de la signature refusé : accès retiré, jamais une déconnexion
+    with _engine().begin() as conn:
+        if status in ('erreur', 'droits'):
+            conn.execute(text("DELETE FROM signature_sorties WHERE activity_id = :i"), {"i": str(act_id)})   # réessayé plus tard
+        else:
+            conn.execute(text("UPDATE signature_sorties SET statut = :s WHERE activity_id = :i"), {"s": status, "i": str(act_id)})
+        if status == 'droits':
+            conn.execute(text("UPDATE strava_users SET sig_write = FALSE WHERE athlete_id = :a"), {"a": aid})
+    return status, sig
+
+def _sig_token_or_off(aid):
+    """Jeton de la signature, ou None après avoir noté que Strava a retiré l'accès. Lève _SigNetwork si Strava ne répond pas."""
+    token = _sig_token(aid)
+    if not token:
+        with _engine().begin() as conn:
+            conn.execute(text("UPDATE strava_users SET sig_write = FALSE WHERE athlete_id = :a"), {"a": aid})
+    return token
+
 @app.route('/api/signature/run', methods=['POST'])
 def api_signature_run():
-    """Appelé par la carte une fois chargée : signe les nouvelles sorties pas encore traitées (2 au plus par appel)."""
+    """Appelé par la carte une fois chargée : signe les nouvelles sorties pas encore traitées (2 au plus par appel).
+    La signature automatique (webhook Strava, plus bas) fait le même travail sans que l'utilisateur ouvre Unlock."""
     if not session.get('access_token'): return jsonify({"error": "Login required"}), 401
     if not _csrf_ok(request.headers.get('X-CSRF')): abort(400)
     if not sig_available(): return jsonify({"done": 0, "on": False})
@@ -4130,57 +4194,35 @@ def api_signature_run():
         return jsonify({"on": bool(p and p['on']), "write": bool(p and p['write']), "all": bool(p and p['all']), **k})
     if not (p and p['on'] and p['since']): return out(done=0)
     if not p['write']: return out(done=0, autoriser=True)
+    grid = _sig_grid()
+    if grid != p.get('grid'):   # taille de bloc regardée : reprise par la signature automatique
+        try:
+            with _engine().begin() as conn:
+                conn.execute(text("UPDATE strava_users SET sig_grid = :g WHERE athlete_id = :a"), {"g": grid, "a": aid})
+        except Exception:
+            pass   # migration 2026-12-12 pas encore faite
     # Historique pas encore lu en entier : un bloc « nouveau » pourrait déjà avoir été vu. On attend.
     if _hist_pending() or not _quota_ok(): return out(done=0, plus_tard=True)
-    since = max(int(p['since'].timestamp()), int(time.time()) - SIG_MAX_AGE_DAYS * 86400)
     try:
-        with _engine().begin() as conn:
-            conn.execute(text("DELETE FROM signature_sorties WHERE athlete_id = :a AND created_at < NOW() - make_interval(days => :d)"),
-                         {"a": aid, "d": SIG_KEEP_DAYS})
-            todo = [r.activity_id for r in conn.execute(text("""
-                SELECT a.activity_id FROM activities a
-                WHERE a.athlete_id = :a AND a.start_epoch >= :s
-                  AND NOT EXISTS (SELECT 1 FROM signature_sorties s WHERE s.activity_id = a.activity_id)
-                ORDER BY a.start_epoch LIMIT :n"""), {"a": aid, "s": since, "n": SIG_PER_CALL + 1})]
+        todo = _sig_todo(aid, _sig_since(p), SIG_PER_CALL + 1)
     except Exception as e:
         print(f"Signature, sorties à traiter : {e}")
         return out(done=0)
     if not todo: return out(done=0)
     try:
-        token = _sig_token(aid)
+        token = _sig_token_or_off(aid)
     except _SigNetwork:
         return out(done=0, plus_tard=True)
     if not token:   # Strava a retiré l'accès en écriture (révoqué depuis les réglages Strava)
-        with _engine().begin() as conn:
-            conn.execute(text("UPDATE strava_users SET sig_write = FALSE WHERE athlete_id = :a"), {"a": aid})
         p['write'] = False
         _sig_session(p)
         return out(done=0, autoriser=True)
     acts = get_strava_activities_cached()
-    grid = _sig_grid()
     data = _activities_data('all', 'all', grid)
     done, lines = 0, []
     for act_id in todo[:SIG_PER_CALL]:
-        # Réservation d'abord : deux onglets ouverts ne signent jamais deux fois la même sortie
-        with _engine().begin() as conn:
-            got = conn.execute(text("""INSERT INTO signature_sorties (activity_id, athlete_id, statut) VALUES (:i, :a, 'en_cours')
-                                       ON CONFLICT (activity_id) DO NOTHING RETURNING activity_id"""), {"i": str(act_id), "a": aid}).fetchone()
-        if not got: continue
-        try:
-            sig = _sig_line(acts, data, grid, act_id, p['all'])
-        except Exception as e:
-            print(f"Signature, calcul {act_id} : {e}")
-            sig, status = None, 'erreur'
-        else:
-            status = 'rien' if sig is None else _sig_write(token, act_id, sig['line'])
-            if status == 'auth': status = 'droits'   # jeton de la signature refusé : accès retiré, jamais une déconnexion
-        with _engine().begin() as conn:
-            if status in ('erreur', 'droits'):
-                conn.execute(text("DELETE FROM signature_sorties WHERE activity_id = :i"), {"i": str(act_id)})   # réessayé plus tard
-            else:
-                conn.execute(text("UPDATE signature_sorties SET statut = :s WHERE activity_id = :i"), {"s": status, "i": str(act_id)})
-            if status == 'droits':
-                conn.execute(text("UPDATE strava_users SET sig_write = FALSE WHERE athlete_id = :a"), {"a": aid})
+        status, sig = _sig_one(aid, act_id, acts, data, grid, token, p['all'])
+        _sig_unqueue(act_id)
         if status == 'droits':
             p['write'] = False
             _sig_session(p)
@@ -4190,6 +4232,205 @@ def api_signature_run():
             done += 1
             lines.append(sig['text'])
     return out(done=done, lignes=lines, more=len(todo) > SIG_PER_CALL)
+
+# ------------------------------------------------------------
+# Signature automatique : Strava prévient Unlock à chaque nouvelle sortie (webhook)
+# ------------------------------------------------------------
+# 1. Strava appelle POST /strava/webhook dès qu'une sortie est créée. Il faut répondre en moins de 2 s :
+#    la sortie est seulement mise en file (signature_file), si l'athlète a activé la signature.
+# 2. Toutes les minutes, Supabase (pg_cron) appelle POST /api/cron/signature, mais seulement s'il y a quelque
+#    chose en file. Unlock relit alors l'historique de l'athlète sur Strava avec le jeton de la signature,
+#    calcule la phrase comme à l'ouverture de la carte, puis l'écrit.
+# 3. Une sortie pas encore visible chez Strava, ou Strava indisponible : réessayée plus tard (2, 4, 8… minutes),
+#    abandonnée après SIG_QUEUE_TRIES essais. Les sports sans GPS finissent ainsi abandonnés sans rien écrire.
+# Bonus : quand un athlète retire l'accès à Unlock depuis Strava, le webhook le dit et ses données sont effacées.
+# Mise en place : migration 2026-12-12_signature_auto.sql, puis bouton « Activer » dans l'admin (abonnement Strava).
+SIG_QUEUE_DELAY_MIN = 2      # attente après l'envoi de la sortie (le temps que l'utilisateur écrive sa description)
+SIG_QUEUE_TRIES = 6
+SIG_CRON_BUDGET_S = 6.0      # au-delà, on s'arrête : la suite part au passage suivant (limite de 10 s de Vercel)
+_KV_CACHE = {}
+
+def _kv_get(key, max_age=60):
+    hit = _KV_CACHE.get(key)
+    if hit and time.time() - hit[0] < max_age: return hit[1]
+    v = None
+    if DB_URL:
+        try:
+            with _engine().connect() as conn:
+                v = conn.execute(text("SELECT value FROM app_kv WHERE key = :k"), {"k": key}).scalar()
+        except Exception:
+            v = None
+    _KV_CACHE[key] = (time.time(), v)
+    return v
+
+def _webhook_token():
+    """Jeton de vérification de l'abonnement Strava, dérivé de SECRET_KEY (aucune variable de plus à créer)."""
+    return hmac.new(app.secret_key.encode(), b'unlock-strava-webhook', hashlib.sha256).hexdigest()[:32]
+
+def sig_auto():
+    """Vrai si l'abonnement aux nouvelles sorties est en place (la ligne arrive sans ouvrir Unlock)."""
+    v = _kv_get('strava_webhook')
+    return bool(v and v.get('id'))
+
+def _sig_unqueue(act_id):
+    try:
+        with _engine().begin() as conn:
+            conn.execute(text("DELETE FROM signature_file WHERE activity_id = :i"), {"i": str(act_id)})
+    except Exception:
+        pass   # migration 2026-12-12 pas encore faite
+
+def _sig_retry(conn, act_ids):
+    """Réessai plus tard (2, 4, 8… minutes), abandon après SIG_QUEUE_TRIES essais."""
+    if not act_ids: return
+    conn.execute(text("""UPDATE signature_file SET essais = essais + 1,
+                           apres = NOW() + make_interval(mins => LEAST(60, POWER(2, essais + 1)::int))
+                         WHERE activity_id = ANY(:i)"""), {"i": [str(x) for x in act_ids]})
+    conn.execute(text("DELETE FROM signature_file WHERE activity_id = ANY(:i) AND essais >= :m"),
+                 {"i": [str(x) for x in act_ids], "m": SIG_QUEUE_TRIES})
+
+@app.route('/strava/webhook', methods=['GET', 'POST'])
+def strava_webhook():
+    if request.method == 'GET':   # validation de l'abonnement par Strava
+        if request.args.get('hub.mode') == 'subscribe' and secrets.compare_digest(
+                (request.args.get('hub.verify_token') or '').encode(), _webhook_token().encode()):
+            return jsonify({"hub.challenge": request.args.get('hub.challenge', '')})
+        return jsonify({"error": "Jeton invalide"}), 403
+    ev = request.get_json(silent=True) or {}
+    sub = _kv_get('strava_webhook', max_age=300) or {}
+    if not sub.get('id') or str(ev.get('subscription_id')) != str(sub.get('id')):
+        return jsonify({"ok": True})   # événement qui ne vient pas de notre abonnement : ignoré
+    try:
+        owner, obj, kind = int(ev.get('owner_id')), ev.get('object_id'), ev.get('aspect_type')
+    except (TypeError, ValueError):
+        return jsonify({"ok": True})
+    try:
+        if ev.get('object_type') == 'athlete' and str((ev.get('updates') or {}).get('authorized')).lower() == 'false':
+            # Accès retiré depuis Strava : tout ce qui concerne l'athlète est effacé (Strava API Policy)
+            _purge_user(None, owner, 'revocation_strava')
+            log_event('delete', owner)
+        elif ev.get('object_type') == 'activity' and kind == 'create' and obj:
+            with _engine().begin() as conn:
+                conn.execute(text("""INSERT INTO signature_file (activity_id, athlete_id, apres)
+                                     SELECT :i, :a, NOW() + make_interval(mins => :d) FROM strava_users
+                                     WHERE athlete_id = :a AND sig_on AND sig_write
+                                       AND NOT EXISTS (SELECT 1 FROM signature_sorties WHERE activity_id = :i)
+                                     ON CONFLICT (activity_id) DO NOTHING"""),
+                             {"i": str(obj), "a": owner, "d": SIG_QUEUE_DELAY_MIN})
+        elif ev.get('object_type') == 'activity' and kind == 'delete' and obj:
+            _sig_unqueue(obj)
+    except Exception as e:
+        print(f"Webhook Strava : {e}")
+    return jsonify({"ok": True})   # toujours 200, sinon Strava renvoie l'événement
+
+def _sig_auto_athlete(aid, ids):
+    """Signe les sorties en file d'un athlète, hors de toute visite (session de travail créée pour lui)."""
+    with app.test_request_context('/api/cron/signature'):
+        p = _sig_prefs(aid)
+        with _engine().begin() as conn:
+            if not (p and p['on'] and p['write'] and p['since']):
+                conn.execute(text("DELETE FROM signature_file WHERE athlete_id = :a"), {"a": aid})
+                return 0
+        try:
+            token = _sig_token_or_off(aid)
+        except _SigNetwork:
+            token = False
+        if token is None:
+            with _engine().begin() as conn:
+                conn.execute(text("DELETE FROM signature_file WHERE athlete_id = :a"), {"a": aid})
+            return 0
+        if token is False or not _quota_ok():
+            with _engine().begin() as conn: _sig_retry(conn, ids)
+            return 0
+        # Sans jeton de renouvellement en session : _valid_token() garde celui-ci (valable encore au moins 5 min)
+        session.update(access_token=token, athlete_id=aid, expires_at=time.time() + 290)
+        try:
+            for _ in range(3):   # historique long : on finit de le lire, sinon un bloc « nouveau » pourrait être faux
+                if not _hist_pending(): break
+                if _hist_chunk().get('paused'): break
+            if _hist_pending(): raise RuntimeError("historique incomplet")
+            acts = get_strava_activities_cached()
+            grid = p.get('grid') or 250
+            data = _activities_data('all', 'all', grid)
+            with _engine().connect() as conn:
+                starts = {r.activity_id: r.start_epoch for r in conn.execute(text(
+                    "SELECT activity_id, start_epoch FROM activities WHERE activity_id = ANY(:i)"), {"i": [str(x) for x in ids]})}
+        except Exception as e:
+            print(f"Signature automatique, lecture de {aid} : {e}")
+            with _engine().begin() as conn: _sig_retry(conn, ids)
+            return 0
+        since, done, later = _sig_since(p), 0, []
+        for act_id in ids:
+            if act_id not in starts:   # pas encore chez Strava, ou sport sans GPS
+                later.append(act_id); continue
+            if starts[act_id] < since:   # sortie d'avant l'activation (ou trop ancienne)
+                _sig_unqueue(act_id); continue
+            status, _ = _sig_one(aid, act_id, acts, data, grid, token, p['all'])
+            if status == 'erreur':
+                later.append(act_id); continue
+            _sig_unqueue(act_id)
+            if status == 'droits': break
+            done += status == 'ok'
+        if later:
+            with _engine().begin() as conn: _sig_retry(conn, later)
+        return done
+
+@app.route('/api/cron/signature', methods=['GET', 'POST'])
+def cron_signature():
+    """Appelé chaque minute par Supabase (pg_cron) quand des sorties attendent leur ligne. Même secret que le nettoyage."""
+    cron_secret = (os.getenv('CRON_SECRET') or '').strip()
+    auth_header = request.headers.get('Authorization') or ''
+    if not cron_secret or not secrets.compare_digest(auth_header.encode(), f"Bearer {cron_secret}".encode()):
+        return jsonify({"error": "Non autorisé"}), 401
+    if not DB_URL or SIGNATURE_MODE == 'off': return jsonify({"done": 0})
+    t0, done, athletes = time.time(), 0, 0
+    with _engine().connect() as conn:
+        rows = conn.execute(text("""SELECT athlete_id, array_agg(activity_id ORDER BY recu_at) AS ids FROM signature_file
+                                    WHERE apres <= NOW() GROUP BY athlete_id ORDER BY MIN(recu_at) LIMIT 5""")).fetchall()
+    for r in rows:
+        if time.time() - t0 > SIG_CRON_BUDGET_S: break
+        try:
+            done += _sig_auto_athlete(r.athlete_id, list(r.ids))
+        except Exception as e:
+            print(f"Signature automatique, athlète {r.athlete_id} : {e}")
+        athletes += 1
+    return jsonify({"done": done, "athletes": athletes, "duree_s": round(time.time() - t0, 2)})
+
+@app.route('/api/admin/webhook', methods=['GET', 'POST', 'DELETE'])
+def admin_webhook():
+    """Abonnement Strava aux nouvelles sorties (un seul pour toute l'appli). GET : état. POST : créer. DELETE : supprimer."""
+    if not is_admin(): return jsonify({"error": "Introuvable"}), 404
+    if request.method != 'GET' and not _csrf_ok(request.headers.get('X-CSRF')): abort(400)
+    base = "https://www.strava.com/api/v3/push_subscriptions"
+    creds = {'client_id': CLIENT_ID, 'client_secret': CLIENT_SECRET}
+    callback = url_for('strava_webhook', _external=True, _scheme='https')
+    try:
+        if request.method == 'POST':
+            r = requests.post(base, data={**creds, 'callback_url': callback, 'verify_token': _webhook_token()}, timeout=15)
+            if r.status_code not in (200, 201):
+                return jsonify({"error": f"Strava a refusé l'abonnement ({r.status_code}) : {r.text[:300]}"}), 502
+        elif request.method == 'DELETE':
+            cur = _kv_get('strava_webhook', max_age=0) or {}
+            if cur.get('id'):
+                requests.delete(f"{base}/{cur['id']}", params=creds, timeout=15)
+            kv_set('strava_webhook', {})
+            _KV_CACHE.pop('strava_webhook', None)
+            return jsonify({"active": False})
+        r = requests.get(base, params=creds, timeout=15)
+        subs = r.json() if r.status_code == 200 else []
+        if not isinstance(subs, list): subs = []
+    except Exception as e:
+        return jsonify({"error": f"Strava injoignable : {e}"}), 502
+    sub = subs[0] if subs else None
+    kv_set('strava_webhook', {'id': sub['id'], 'callback': sub.get('callback_url')} if sub else {})
+    _KV_CACHE.pop('strava_webhook', None)
+    queue = None
+    try:
+        with _engine().connect() as conn:
+            queue = conn.execute(text("SELECT COUNT(*) FROM signature_file")).scalar()
+    except Exception:
+        pass
+    return jsonify({"active": bool(sub), "callback": sub and sub.get('callback_url'), "expected": callback, "queue": queue,
+                    "cron": bool(os.getenv('CRON_SECRET'))})
 
 
 @app.errorhandler(404)

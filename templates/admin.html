@@ -170,6 +170,20 @@
           <div class="cap__side" id="pr-side"></div>
         </section>
 
+        <!-- Signature automatique (abonnement Strava aux nouvelles sorties) -->
+        <section class="surface cap" aria-labelledby="wh-t" id="wh-card" hidden>
+          <div>
+            <h2 class="cap__label" id="wh-t">Signature automatique</h2>
+            <div class="cap__big"><span id="wh-state">–</span></div>
+            <p class="kpi__help" id="wh-queue" style="margin-top:6px"></p>
+            <div class="pr-actions">
+              <button type="button" class="btn btn--primary btn--sm" id="wh-on">Activer</button>
+              <button type="button" class="btn btn--outline btn--sm" id="wh-off" hidden>Désactiver</button>
+            </div>
+          </div>
+          <div class="cap__side" id="wh-side"></div>
+        </section>
+
         <!-- KPI -->
         <div class="kpis5">
           <div class="surface kpi"><span class="kpi__label">Actifs aujourd'hui</span><span class="kpi__val" id="k-today">–</span><span class="kpi__sub" id="k-today-sub"></span><span class="kpi__help">Utilisateurs venus depuis minuit</span></div>
@@ -360,14 +374,41 @@
   $('pr-go').addEventListener('click', () => runPrep(false));
   $('pr-reset').addEventListener('click', () => runPrep(true));
 
+  function renderWh(w) {
+    $('wh-card').hidden = false;
+    $('wh-state').textContent = w.active ? 'Active' : 'Inactive';
+    $('wh-on').hidden = !!w.active; $('wh-off').hidden = !w.active;
+    $('wh-queue').textContent = w.queue == null ? '' : `${w.queue} sortie${w.queue > 1 ? 's' : ''} en attente de leur ligne`;
+    const bad = w.active && w.callback !== w.expected;
+    $('wh-side').innerHTML = (bad ? `<div class="callout callout--warn">${Unlock.icon('alert', 'i callout__i')}<span>Strava appelle <b>${Unlock.esc(w.callback || '')}</b> au lieu de <b>${Unlock.esc(w.expected)}</b>. Désactive puis réactive depuis la bonne adresse.</span></div>` : '')
+      + (w.active ? `<div class="callout">${Unlock.icon('check-circle', 'i callout__i')}<span>Strava prévient Unlock à chaque nouvelle sortie. La ligne arrive quelques minutes après, si l'athlète a activé la signature.</span></div>`
+        : `<div class="callout callout--warn">${Unlock.icon('clock', 'i callout__i')}<span>Sans abonnement, la ligne s'ajoute seulement quand l'athlète ouvre Unlock.</span></div>`)
+      + `<div class="callout">${Unlock.icon('info', 'i callout__i')}<span>À faire une fois : migrations <b>2026-12-12_signature_auto.sql</b> puis <b>2026-12-12_signature_cron.sql</b> dans Supabase${w.cron ? '' : ', et la variable <b>CRON_SECRET</b> dans Vercel'}.</span></div>`;
+  }
+  async function whCall(method) {
+    Unlock.busy.on('Abonnement Strava');
+    try {
+      const r = await fetch('/api/admin/webhook', { method, credentials: 'same-origin',
+        headers: { Accept: 'application/json', 'X-CSRF': (window.UNLOCK_CONFIG || {}).csrf || '' } });
+      const w = await r.json();
+      if (!r.ok) throw new Error(w.error || r.status);
+      renderWh(w);
+      Unlock.toast(w.active ? 'Signature automatique activée.' : 'Signature automatique désactivée.', 'check-circle');
+    } catch (e) { Unlock.toast(String(e.message || e), 'alert', 6000); }
+    finally { Unlock.busy.off(); }
+  }
+  $('wh-on').addEventListener('click', () => whCall('POST'));
+  $('wh-off').addEventListener('click', () => whCall('DELETE'));
+
   async function load() {
     if (first) Unlock.loader.show(['Chargement du tableau de bord…']); else Unlock.busy.on('Actualisation du tableau de bord');
     try {
-      const [s, db, pr] = await Promise.all([Unlock.getJSON('/api/admin/stats'), Unlock.getJSON('/api/admin/stockage').catch(() => null),
-        Unlock.getJSON('/api/admin/communes').catch(() => null)]);
+      const [s, db, pr, wh] = await Promise.all([Unlock.getJSON('/api/admin/stats'), Unlock.getJSON('/api/admin/stockage').catch(() => null),
+        Unlock.getJSON('/api/admin/communes').catch(() => null), Unlock.getJSON('/api/admin/webhook').catch(() => null)]);
       render(s);
       if (db) renderDb(db);
       if (pr && !prRunning) renderPrep(pr);
+      if (wh && !wh.error) renderWh(wh);
       $('updated').textContent = 'Actualisé à ' + new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
     } catch (e) { Unlock.toast('Impossible de charger le tableau de bord.', 'alert'); }
     finally { if (first) { Unlock.loader.hide(); first = false; } Unlock.busy.off(); }
