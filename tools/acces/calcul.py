@@ -180,14 +180,44 @@ def cles_communes(geoms, dlat):
     return np.unique(np.concatenate(out)) if out else np.empty(0, np.int64)
 
 
+# Copies de secours d'un même fichier, essayées si la source principale ne répond pas
+MIROIRS = {
+    'https://download.geofabrik.de/europe/belgium-latest.osm.pbf': [
+        'https://download.openstreetmap.fr/extracts/europe/belgium-latest.osm.pbf'],
+}
+
+
+def telecharger(src, dest):
+    """Télécharge en IPv4 (les machines GitHub n'ont pas d'IPv6 : « Network is unreachable »),
+    avec 3 essais par source puis les copies de secours."""
+    import socket
+    orig = socket.getaddrinfo
+    socket.getaddrinfo = lambda host, port, family=0, *a, **k: orig(host, port, socket.AF_INET, *a, **k)
+    try:
+        erreur = None
+        for url in [src] + MIROIRS.get(src, []):
+            for essai in range(3):
+                try:
+                    req = urllib.request.Request(url, headers={'User-Agent': 'unlock-app (calcul mensuel des blocs inaccessibles)'})
+                    with urllib.request.urlopen(req, timeout=600) as r, open(dest, 'wb') as fh:
+                        shutil.copyfileobj(r, fh, 1 << 20)
+                    print(f'Téléchargé : {url} ({os.path.getsize(dest) / 1e6:.0f} Mo)')
+                    return
+                except Exception as e:
+                    erreur = e
+                    print(f'Téléchargement {url}, essai {essai + 1} : {e}', file=sys.stderr)
+                    time.sleep(20 * (essai + 1))
+        raise erreur
+    finally:
+        socket.getaddrinfo = orig
+
+
 def main(src, outdir):
     t0 = time.time()
     tmp = None
     if src.startswith('http'):
         tmp = tempfile.NamedTemporaryFile(suffix='.osm.pbf', delete=False); tmp.close()
-        req = urllib.request.Request(src, headers={'User-Agent': 'unlock-app (calcul mensuel des blocs inaccessibles)'})
-        with urllib.request.urlopen(req, timeout=600) as r, open(tmp.name, 'wb') as fh:
-            shutil.copyfileobj(r, fh, 1 << 20)
+        telecharger(src, tmp.name)
         path = tmp.name
     else:
         path = src
