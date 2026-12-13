@@ -1247,9 +1247,152 @@
     "velo": 2567
    },
    "communes": 183
+  },
+  "BEBRU": {
+   "100": {
+    "blocs": 16235,
+    "pied": 1092,
+    "velo": 1512
+   },
+   "250": {
+    "blocs": 2600,
+    "pied": 34,
+    "velo": 50
+   },
+   "communes": 19
+  },
+  "BEVAN": {
+   "100": {
+    "blocs": 285140,
+    "pied": 89800,
+    "velo": 93990
+   },
+   "250": {
+    "blocs": 45638,
+    "pied": 4288,
+    "velo": 4696
+   },
+   "communes": 67
+  },
+  "BEVBR": {
+   "100": {
+    "blocs": 211538,
+    "pied": 57087,
+    "velo": 60030
+   },
+   "250": {
+    "blocs": 33833,
+    "pied": 1731,
+    "velo": 1941
+   },
+   "communes": 63
+  },
+  "BEVLI": {
+   "100": {
+    "blocs": 242425,
+    "pied": 72979,
+    "velo": 74453
+   },
+   "250": {
+    "blocs": 38786,
+    "pied": 3464,
+    "velo": 3588
+   },
+   "communes": 38
+  },
+  "BEVOV": {
+   "100": {
+    "blocs": 302336,
+    "pied": 95181,
+    "velo": 97912
+   },
+   "250": {
+    "blocs": 48366,
+    "pied": 3710,
+    "velo": 3898
+   },
+   "communes": 55
+  },
+  "BEVWV": {
+   "100": {
+    "blocs": 319059,
+    "pied": 122306,
+    "velo": 125481
+   },
+   "250": {
+    "blocs": 51040,
+    "pied": 5986,
+    "velo": 6226
+   },
+   "communes": 62
+  },
+  "BEWBR": {
+   "100": {
+    "blocs": 109616,
+    "pied": 43347,
+    "velo": 44341
+   },
+   "250": {
+    "blocs": 17545,
+    "pied": 2295,
+    "velo": 2382
+   },
+   "communes": 27
+  },
+  "BEWHT": {
+   "100": {
+    "blocs": 380917,
+    "pied": 158171,
+    "velo": 160991
+   },
+   "250": {
+    "blocs": 60953,
+    "pied": 8707,
+    "velo": 9003
+   },
+   "communes": 69
+  },
+  "BEWLG": {
+   "100": {
+    "blocs": 385287,
+    "pied": 144641,
+    "velo": 147557
+   },
+   "250": {
+    "blocs": 61659,
+    "pied": 7706,
+    "velo": 8001
+   },
+   "communes": 84
+  },
+  "BEWLX": {
+   "100": {
+    "blocs": 445439,
+    "pied": 184693,
+    "velo": 185632
+   },
+   "250": {
+    "blocs": 71255,
+    "pied": 9915,
+    "velo": 10009
+   },
+   "communes": 43
+  },
+  "BEWNA": {
+   "100": {
+    "blocs": 367032,
+    "pied": 162509,
+    "velo": 165611
+   },
+   "250": {
+    "blocs": 58748,
+    "pied": 9876,
+    "velo": 10201
+   },
+   "communes": 38
   }
  },
- "fichiers": 96,
+ "fichiers": 97,
  "maj": "2026-12-13",
  "marge_m": 20.0,
  "source": "© contributeurs OpenStreetMap (ODbL)"
