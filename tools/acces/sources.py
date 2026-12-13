@@ -7,6 +7,8 @@ Lit la page d'index de chaque région française et garde les fichiers « <nom>-
 import json, re, sys, urllib.request
 
 BASE = 'https://download.openstreetmap.fr/extracts/europe/france/'
+# Belgique entière, en un fichier (Geofabrik, environ 670 Mo) : ses 11 provinces sont calculées ensemble
+BELGIQUE = 'https://download.geofabrik.de/europe/belgium-latest.osm.pbf'
 UA = {'User-Agent': 'unlock-app (calcul mensuel des blocs inaccessibles)'}
 
 
@@ -34,4 +36,5 @@ if __name__ == '__main__':
     if len(urls) < 90:
         sys.exit(f'Seulement {len(urls)} départements trouvés : la structure du site a peut-être changé')
     lots = [urls[i::n] for i in range(n)]
+    lots.append([BELGIQUE])   # un lot à part : le plus gros fichier, calculé en parallèle des autres
     print(json.dumps({'lot': [{'id': i, 'urls': ' '.join(l)} for i, l in enumerate(lots) if l]}))

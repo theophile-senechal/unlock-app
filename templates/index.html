@@ -69,6 +69,10 @@
 
         <!-- Mode Communes : en-tête du département (visible panneau replié) -->
         <div class="dep-top" id="dep-top" hidden>
+          <div class="seg seg--block pays-seg" id="pays-seg" role="group" aria-label="Pays" hidden>
+            <button type="button" class="seg__btn" data-pays="FR" aria-pressed="true">France</button>
+            <button type="button" class="seg__btn" data-pays="BE" aria-pressed="false">Belgique</button>
+          </div>
           <div class="dep-head">
             <div class="dep-head__name"><span id="dep-name">–</span> <span class="dep-head__code" id="dep-code"></span></div>
             <label class="btn btn--outline btn--sm dep-change">Changer<span class="sr-only"> de département</span>
@@ -112,7 +116,7 @@
 
           <div id="dep-extra" hidden>
             <section class="section" id="dep-rank-section">
-              <div class="section__head"><h2 class="section__title">Vos 5 départements</h2></div>
+              <div class="section__head"><h2 class="section__title" id="dep-rank-title">Vos 5 départements</h2></div>
               <ol class="rank" id="dep-rank"></ol>
             </section>
             <section class="section" id="dep-top-section">
@@ -389,7 +393,7 @@
     $('route-hint').hidden = m !== 'route';
     const zones = m === 'communes' || m === 'france';   // communes d'un département, ou départements de France
     $('act-stats').hidden = zones;
-    $('panel-title').textContent = m === 'grid' ? 'Vos blocs' : m === 'communes' ? 'Vos communes' : m === 'france' ? 'Votre France' : 'Vos tracés';
+    $('panel-title').textContent = m === 'grid' ? 'Vos blocs' : m === 'communes' ? 'Vos communes' : m === 'france' ? `Votre ${Dep.paysName()}` : 'Vos tracés';
     $('dep-back').hidden = m !== 'communes';
     document.body.classList.toggle('mode-communes', zones);
     Dep.leave();
@@ -415,6 +419,7 @@
     const t0 = performance.now(), wasFirst = firstLoad;
     try {
       data = await Unlock.getJSON(`/api/activities?year=${encodeURIComponent(year)}&grid_size=${grid}&sport_type=${encodeURIComponent(sport)}`);
+      Dep.paysLabel();   // bouton du mode : « France », « Belgique » ou « Pays »
       // Durée du premier chargement (première synchro Strava, relecture ou cache)
       if (wasFirst) Unlock.track('synchro', { d: Unlock.sync, v: performance.now() - t0 });
       fillSelects(sport, year);
@@ -609,8 +614,12 @@
     });
   }
 
+  // Deux pays dans les communes de l'athlète : petit repère « BE » à côté des communes belges
+  const deuxPays = () => { const l = data.top_municipalities || []; return l.some((c) => String(c.code || '').startsWith('BE')) && l.some((c) => c.code && !String(c.code).startsWith('BE')); };
+  const tagBE = (c, deux) => (deux && String(c.code || '').startsWith('BE') ? ' <span class="be-tag" title="Belgique">BE</span>' : '');
   function renderTop() {
     const list = $('top-list'); list.innerHTML = '';
+    const deux = deuxPays();
     const cities = [...(data.top_municipalities || [])].sort((a, b) => b.stats[sortKey] - a.stats[sortKey]).slice(0, 5);
     cities.forEach((c, i) => {
       const li = document.createElement('li');
@@ -618,7 +627,7 @@
       const sub = sortKey === 'percent' ? `${Unlock.fmt(c.stats.blocks)} blocs` : `${Unlock.fmt(c.stats.percent, 1)}\u00a0%`;
       const medal = i + 1;
       li.innerHTML = `<button type="button" class="rank__item" data-city="${Unlock.esc(c.name)}" aria-current="${c.name === selectedCity}">
-        <span class="rank__pos">${medal}</span><span class="rank__name" title="${Unlock.esc(c.name)}">${Unlock.esc(c.name)}</span>
+        <span class="rank__pos">${medal}</span><span class="rank__name" title="${Unlock.esc(c.name)}">${Unlock.esc(c.name)}${tagBE(c, deux)}</span>
         <span class="rank__val">${main}<small>${sub}</small></span></button>`;
       li.firstElementChild.addEventListener('click', () => {
         Unlock.track('carte_commune', { d: 'classement' });
@@ -645,6 +654,27 @@
     let cur = null, geo = null, selected = null, entered = false, selLayer = null;
     // Portée : 'dep' (les communes d'un département) ou 'france' (les départements de métropole)
     let scope = 'dep', frGeo = null, frTimer = null, frTries = 0, pendingCommune = null;
+    // Pays de la vue Pays : France ou Belgique (sélecteur affiché seulement si l'athlète a des communes dans les deux)
+    let pays = 'FR'; const frGeoBy = {};
+    const PN = { FR: 'France', BE: 'Belgique' }, DE = { FR: 'de France', BE: 'de Belgique' }, EN = { FR: 'en France', BE: 'en Belgique' };
+    const paysOf = (code) => (String(code || '').startsWith('BE') ? 'BE' : 'FR');
+    const paysList = () => { const s = new Set(deps().map((d) => d.pays || paysOf(d.code))); return ['FR', 'BE'].filter((p) => s.has(p)); };
+    const depsP = () => deps().filter((d) => (d.pays || paysOf(d.code)) === pays);
+    // Libellé sous le nom d'une zone : numéro du département, ou « Province » / « Région »
+    const zoneSub = (x) => (paysOf(x.code) === 'BE' ? (x.code === 'BEBRU' ? 'Région' : 'Province') : x.code);
+    const zoneName = (code) => (deps().find((d) => d.code === code) || {}).name || code;
+    const zoneWord = (code) => (code === 'BEBRU' ? 'région' : paysOf(code) === 'BE' ? 'province' : 'département');
+    function choosePays() {   // pays affiché par défaut : celui où l'athlète a le plus de communes
+      const l = paysList(); if (!l.length) return;
+      if (!l.includes(pays)) {
+        const n = (p) => deps().filter((d) => (d.pays || paysOf(d.code)) === p).reduce((a, d) => a + d.visited, 0);
+        pays = l.slice().sort((a, b) => n(b) - n(a))[0];
+      }
+    }
+    function paysLabel() {     // bouton du mode : « France », « Belgique », ou « Pays » avec les deux
+      const l = paysList(), b = document.querySelector('.seg__btn[data-mode="france"]');
+      if (b) b.textContent = l.length > 1 ? 'Pays' : PN[l[0] || 'FR'];
+    }
     const STEPS = [[10, .16], [25, .30], [50, .48], [75, .70], [101, .92]];
     // Départements : % de communes explorées souvent faible, paliers plus serrés pour garder du contraste
     const DEP_STEPS = [[2, .16], [5, .30], [15, .48], [40, .70], [101, .92]];
@@ -666,55 +696,72 @@
     }
 
     function franceTotals() {
-      const F = data.france || {}, list = deps();
+      const P = (data.pays || {})[pays] || {}, F = pays === 'FR' ? (data.france || {}) : {}, list = depsP();
       const visited = list.reduce((a, d) => a + d.visited, 0);
-      const total = F.communes || 34935;
-      return { visited, total, percent: total ? visited / total * 100 : 0, deps: list.length, depsTotal: F.departements || 101,
-        at100: F.at100 != null ? F.at100 : list.reduce((a, d) => a + d.at100, 0), over50: list.reduce((a, d) => a + d.over50, 0) };
+      const total = P.communes || F.communes || (pays === 'BE' ? 565 : 34935);
+      return { visited, total, percent: total ? visited / total * 100 : 0, deps: list.length, depsTotal: P.zones || F.departements || (pays === 'BE' ? 11 : 101),
+        at100: P.at100 != null ? P.at100 : list.reduce((a, d) => a + d.at100, 0), over50: list.reduce((a, d) => a + d.over50, 0) };
     }
     function fillSelect(value) {
       const sel = $('dep-select'); sel.innerHTML = '';
-      sel.add(new Option('Toute la France', FR_KEY));
-      // Liste complète rangée par numéro (2A et 2B entre 19 et 21, outre-mer à la fin), le top 5 garde l'ordre du classement
+      paysList().forEach((p) => sel.add(new Option(p === 'BE' ? 'Toute la Belgique' : 'Toute la France', p)));
+      if (!paysList().length) sel.add(new Option('Toute la France', FR_KEY));
+      // Départements rangés par numéro (2A et 2B entre 19 et 21, outre-mer à la fin), puis provinces par nom ;
+      // le top 5 garde l'ordre du classement
       const depKey = (c) => (c === '2A' ? 20.1 : c === '2B' ? 20.2 : parseFloat(c) || 999);
-      [...deps()].sort((a, b) => depKey(a.code) - depKey(b.code))
-        .forEach((x) => sel.add(new Option(`${x.code} · ${x.name} · ${pctTxt(x.percent)}`, x.code)));
+      const fr = deps().filter((d) => paysOf(d.code) === 'FR').sort((a, b) => depKey(a.code) - depKey(b.code));
+      const be = deps().filter((d) => paysOf(d.code) === 'BE').sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+      fr.forEach((x) => sel.add(new Option(`${x.code} · ${x.name} · ${pctTxt(x.percent)}`, x.code)));
+      be.forEach((x) => sel.add(new Option(`${x.name} · ${pctTxt(x.percent)}`, x.code)));
       sel.value = value;
     }
     function fillRank() {
-      $('dep-rank').innerHTML = deps().slice(0, 5).map((x, i) => `<li><button type="button" class="rank__item" data-dep="${Unlock.esc(x.code)}" aria-current="${scope === 'dep' && x.code === cur}">
-        <span class="rank__pos">${i + 1}</span><span class="rank__name">${Unlock.esc(x.name)}<small class="rank__sub">${Unlock.esc(x.code)} · ${Unlock.fmt(x.visited)}/${Unlock.fmt(x.total)} communes</small></span>
+      // Vue Pays : les zones du pays affiché ; un département : celles de son pays
+      const list = scope === 'france' ? depsP() : deps().filter((d) => paysOf(d.code) === paysOf(cur));
+      $('dep-rank-title').textContent = (scope === 'france' ? pays : paysOf(cur)) === 'BE' ? 'Vos 5 provinces' : 'Vos 5 départements';
+      $('dep-rank').innerHTML = list.slice(0, 5).map((x, i) => `<li><button type="button" class="rank__item" data-dep="${Unlock.esc(x.code)}" aria-current="${scope === 'dep' && x.code === cur}">
+        <span class="rank__pos">${i + 1}</span><span class="rank__name">${Unlock.esc(x.name)}<small class="rank__sub">${Unlock.esc(zoneSub(x))} · ${Unlock.fmt(x.visited)}/${Unlock.fmt(x.total)} communes</small></span>
         <span class="rank__val rank__val--big">${pctTxt(x.percent)}</span></button></li>`).join('');
     }
+    function fillPaysSeg() {
+      const l = paysList(), seg = $('pays-seg');
+      seg.hidden = scope !== 'france' || l.length < 2;
+      seg.querySelectorAll('[data-pays]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.pays === pays)));
+    }
     function fillFrance() {
-      const has = deps().length > 0;
+      fillPaysSeg();
+      const has = depsP().length > 0;
       $('dep-top').hidden = !has || !!(selected && !mqFloat.matches);
       $('dep-extra').hidden = !has || !!(selected && !mqFloat.matches);
       $('dep-empty').hidden = has;
       if (!has) return;
       const T = franceTotals();
-      $('dep-name').textContent = 'Toute la France'; $('dep-code').textContent = '';
+      $('dep-name').textContent = pays === 'BE' ? 'Toute la Belgique' : 'Toute la France'; $('dep-code').textContent = '';
+      $('panel-title').textContent = `Votre ${PN[pays]}`;
       $('dk-visited').textContent = Unlock.fmt(T.visited); $('dk-total').textContent = Unlock.fmt(T.total);
-      $('dk-pct').textContent = pctFr(T.percent); $('dk-scope').textContent = 'des communes de France';
+      $('dk-pct').textContent = pctFr(T.percent); $('dk-scope').textContent = `des communes ${DE[pays]}`;
       requestAnimationFrame(() => { $('dk-fill').style.width = Math.max(1.5, T.percent) + '%'; });
       $('ds-visited').textContent = Unlock.fmt(T.visited); $('ds-total').textContent = '';
-      $('ds-pct-lbl').textContent = 'Départements';
+      $('ds-pct-lbl').textContent = pays === 'BE' ? 'Provinces' : 'Départements';
       $('ds-pct').innerHTML = `${Unlock.fmt(T.deps)}<small>/${Unlock.fmt(T.depsTotal)}</small>`;
       $('ds-100').textContent = Unlock.fmt(T.at100); $('ds-50').textContent = Unlock.fmt(T.over50);
-      fillSelect(FR_KEY); fillRank();
-      $('dep-top-title').textContent = 'Vos 5 communes en France';
-      $('dep-legend-title').textContent = 'Part explorée de chaque département';
-      const cs = [...(data.top_municipalities || [])].filter((c) => c.code)
+      fillSelect(pays); fillRank();
+      $('dep-top-title').textContent = `Vos 5 communes ${EN[pays]}`;
+      $('dep-legend-title').textContent = pays === 'BE' ? 'Part explorée de chaque province' : 'Part explorée de chaque département';
+      const cs = [...(data.top_municipalities || [])].filter((c) => c.code && paysOf(c.code) === pays)
         .sort((a, b) => b.stats.percent - a.stats.percent || b.stats.blocks - a.stats.blocks).slice(0, 5);
       $('dep-communes').innerHTML = cs.map((c, i) => `<li><button type="button" class="rank__item" data-code="${Unlock.esc(c.code)}" data-cdep="${Unlock.esc(c.dep || '')}">
-        <span class="rank__pos">${i + 1}</span><span class="rank__name" title="${Unlock.esc(c.name)}">${Unlock.esc(c.name)}<small class="rank__sub">${Unlock.esc(c.dep || '')}</small></span>
+        <span class="rank__pos">${i + 1}</span><span class="rank__name" title="${Unlock.esc(c.name)}">${Unlock.esc(c.name)}<small class="rank__sub">${Unlock.esc(pays === 'BE' ? zoneName(c.dep) : (c.dep || ''))}</small></span>
         <span class="rank__val">${pctTxt(c.stats.percent)}<small>${Unlock.fmt(c.stats.blocks)}/${Unlock.fmt(c.stats.total_blocks)} blocs</small></span></button></li>`).join('');
     }
 
     function fillHeader() {
       if (scope === 'france') { fillFrance(); return; }
-      $('dk-scope').textContent = 'des communes du département';
-      $('ds-pct-lbl').textContent = 'Département';
+      fillPaysSeg();
+      const w = zoneWord(cur);
+      $('dk-scope').textContent = w === 'département' ? 'des communes du département' : `des communes de la ${w}`;
+      $('ds-pct-lbl').textContent = w[0].toUpperCase() + w.slice(1);
+      $('dep-back').textContent = `‹ ${PN[paysOf(cur)]}`;
       $('dep-top-title').textContent = 'Vos 5 communes';
       $('dep-legend-title').textContent = 'Part explorée de chaque commune';
       const d = deps().find((x) => x.code === cur);
@@ -723,7 +770,7 @@
       $('dep-extra').hidden = !has || !!(selected && !mqFloat.matches);
       $('dep-empty').hidden = has;
       if (!has) return;
-      $('dep-name').textContent = d.name; $('dep-code').textContent = `(${d.code})`;
+      $('dep-name').textContent = d.name; $('dep-code').textContent = paysOf(d.code) === 'BE' ? '' : `(${d.code})`;
       $('dk-visited').textContent = Unlock.fmt(d.visited); $('dk-total').textContent = Unlock.fmt(d.total);
       $('dk-pct').textContent = pctTxt(d.percent);
       requestAnimationFrame(() => { $('dk-fill').style.width = Math.max(1.5, d.percent) + '%'; });
@@ -778,15 +825,18 @@
     /* ----- Vue France : un polygone par département de métropole ----- */
     async function getFrance() {
       clearTimeout(frTimer);
-      try { frGeo = await Unlock.getJSON('/api/france/geo?v=1'); } catch (e) { if (e.message !== 'auth') Unlock.toast('Carte de France indisponible pour le moment.'); return null; }
+      const p = pays;
+      try { frGeoBy[p] = await Unlock.getJSON(p === 'BE' ? '/api/france/geo?v=1&pays=BE' : '/api/france/geo?v=1'); }
+      catch (e) { if (e.message !== 'auth') Unlock.toast(`Carte ${p === 'BE' ? 'de la Belgique' : 'de France'} indisponible pour le moment.`); return null; }
+      if (p === pays) frGeo = frGeoBy[p];
       // Première fois : les contours se calculent par paquets, on redemande jusqu'à ce que tout soit là
-      if (!frGeo.complete && ++frTries < 40) frTimer = setTimeout(async () => { if (scope === 'france' && entered) { await getFrance(); if (scope === 'france' && entered) drawFrance(false); } }, 1500);
-      return frGeo;
+      if (!frGeoBy[p].complete && ++frTries < 40) frTimer = setTimeout(async () => { if (scope === 'france' && entered && pays === p) { await getFrance(); if (scope === 'france' && entered && pays === p) drawFrance(false); } }, 1500);
+      return frGeoBy[p];
     }
     function drawFrance(fit) {
       layer.clearLayers(); selLayer = null;
       if (!frGeo) return;
-      const byDep = {}; deps().forEach((d) => { byDep[d.code] = d; });
+      const byDep = {}; depsP().forEach((d) => { byDep[d.code] = d; });
       const mine = [];
       frGeo.departements.forEach((g) => {
         const d = byDep[g.code];
@@ -810,21 +860,25 @@
       }
     }
     async function showFrance(fit) {
+      choosePays(); paysLabel();
       unselect(true); fillHeader();
-      if (!deps().length) { layer.clearLayers(); return; }
-      if (!frGeo || !frGeo.complete) { Unlock.busy.on('Chargement de la carte de France', '', { veil: false }); try { await getFrance(); } finally { Unlock.busy.off(); } }
+      if (!depsP().length) { layer.clearLayers(); return; }
+      frGeo = frGeoBy[pays] || null; frTries = 0;
+      if (!frGeo || !frGeo.complete) { Unlock.busy.on(pays === 'BE' ? 'Chargement de la carte de Belgique' : 'Chargement de la carte de France', '', { veil: false }); try { await getFrance(); } finally { Unlock.busy.off(); } }
       if (scope !== 'france' || !entered) return;
       drawFrance(fit);
     }
     function selectDep(code, poly, keepView) {
       if (!keepView) Unlock.track('carte_departement', { d: 'france' });
-      const list = deps(), d = list.find((x) => x.code === code), g = frGeo.departements.find((x) => x.code === code);
-      selected = { kind: 'dep', code, name: g ? g.name : code, dep: 'France', stats: d || null, rank: d ? list.indexOf(d) + 1 : 0 };
+      const list = depsP(), d = list.find((x) => x.code === code), g = frGeo.departements.find((x) => x.code === code);
+      selected = { kind: 'dep', code, name: g ? g.name : code, dep: PN[pays], stats: d || null, rank: d ? list.indexOf(d) + 1 : 0 };
       if (selLayer) layer.removeLayer(selLayer);
       selLayer = L.polygon(poly.getLatLngs(), { color: '#2A030B', weight: 3, fill: false, interactive: false }).addTo(layer);
       selected.bounds = poly.getBounds();
       const p = d ? d.percent : 0;
-      const sub = d ? `${Unlock.esc(code)} · ${ordinal(selected.rank)} département le plus exploré` : `${Unlock.esc(code)} · Pas encore exploré`;
+      const w = zoneWord(code), lab = paysOf(code) === 'BE' ? (w === 'région' ? 'Région' : 'Province') : code;
+      const sub = d ? `${Unlock.esc(lab)} · ${ordinal(selected.rank)} ${w === 'département' ? 'département le plus exploré' : 'province la plus explorée'}`
+        : `${Unlock.esc(lab)} · Pas encore ${w === 'département' ? 'exploré' : 'explorée'}`;
       const line = d ? `<b>${Unlock.fmt(d.visited)}</b> / ${Unlock.fmt(d.total)} communes explorées` : 'Une sortie qui le traverse suffit pour commencer.';
       const meta = d ? [d.at100 ? `${Unlock.fmt(d.at100)} commune${d.at100 > 1 ? 's' : ''} à 100 %` : '', d.over50 ? `${Unlock.fmt(d.over50)} à plus de 50 %` : ''].filter(Boolean).join(' · ') : '';
       const go = `${Unlock.icon('map')}Voir les communes`;
@@ -839,7 +893,7 @@
         $('ctip').hidden = false;
         placeTip();
       } else {
-        $('cc-dep').textContent = 'France';
+        $('cc-dep').textContent = PN[pays];
         $('cc-name').textContent = selected.name;
         $('cc-sub').innerHTML = sub;
         $('cc-pct').textContent = pctTxt(p);
@@ -887,7 +941,8 @@
       selLayer = L.polygon(poly.getLatLngs(), { color: '#2A030B', weight: 3, fill: false, interactive: false }).addTo(layer);
       selected.bounds = poly.getBounds();
       const s = selected.stats, p = s ? s.percent : 0;
-      const sub = s ? `${selected.rank}<sup>e</sup> commune la plus explorée${mqFloat.matches ? '' : ' du département'}` : 'Pas encore explorée';
+      const w = zoneWord(cur), du = w === 'département' ? ' du département' : ` de la ${w}`;
+      const sub = s ? `${selected.rank}<sup>e</sup> commune la plus explorée${mqFloat.matches ? '' : du}` : 'Pas encore explorée';
       const blocks = s ? `<b>${Unlock.fmt(s.blocks)}</b> / ${Unlock.fmt(s.total_blocks)} blocs explorés` : 'Aucun bloc exploré pour l’instant';
       if (mqFloat.matches) {
         $('ct-name').textContent = selected.name;
@@ -985,8 +1040,8 @@
     $('ct-go').addEventListener('click', toBlocks); $('cc-go').addEventListener('click', toBlocks);
     $('dep-select').addEventListener('change', (e) => {
       const v = e.target.value;
-      Unlock.track('carte_departement', { d: v === FR_KEY ? 'liste_france' : 'liste' });
-      if (v === FR_KEY) { if (scope !== 'france') setMode('france'); return; }
+      Unlock.track('carte_departement', { d: v === 'FR' || v === 'BE' ? 'liste_france' : 'liste' });
+      if (v === 'FR' || v === 'BE') { pays = v; if (scope !== 'france') setMode('france'); else showFrance(true); return; }
       if (scope === 'france') goDep(v); else show(v, true);
     });
     $('dep-rank').addEventListener('click', (e) => {
@@ -1005,10 +1060,18 @@
     });
 
     mqFloat.addEventListener('change', () => { if (selected) unselect(); });
+    $('pays-seg').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-pays]'); if (!b || b.dataset.pays === pays) return;
+      Unlock.track('carte_departement', { d: 'pays_' + b.dataset.pays.toLowerCase() });
+      pays = b.dataset.pays; showFrance(true);
+    });
 
     return {
+      paysName() { choosePays(); return PN[pays]; },
+      paysLabel() { paysLabel(); },
       enter(sc) {
         entered = true; scope = sc || 'dep';
+        if (scope === 'dep' && cur) pays = paysOf(cur);
         panel.classList.toggle('is-france', scope === 'france');
         if (scope === 'france') { showFrance(true); return; }
         const list = deps();

@@ -1017,3 +1017,9 @@ html:has(.mapview), html:has(.mapview) body { height: 100%; overflow: hidden; ov
 }
 @media (prefers-reduced-motion: reduce) { .sigcard { animation: none; } .sig .switch__ui, .sig .switch__ui::after { transition: none; } }
 @media print { .sigcard { display: none; } }
+
+/* ---------- France et Belgique (v63) ---------- */
+.pays-seg { margin-bottom: 12px; }
+.be-tag { display: inline-block; margin-left: 5px; padding: 0 5px; border-radius: 5px; background: var(--canvas); color: var(--muted);
+  font-size: .625rem; font-weight: 700; letter-spacing: .04em; line-height: 1.6; vertical-align: 2px; font-family: var(--font-body, inherit); }
+.rank__item[aria-current="true"] .be-tag { background: #fff; }

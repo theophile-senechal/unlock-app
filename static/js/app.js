@@ -560,7 +560,7 @@
     try {
       const r = await U.getJSON(`/api/signature?apercu=1&grid=${encodeURIComponent(grid())}`);
       const p = r.preview;
-      if (!r.on && p && p.recent && p.line && ['dep', 'commune', 'cap'].includes(p.kind)) card(p);
+      if (!r.on && p && p.recent && p.line && ['pays', 'dep', 'commune', 'cap'].includes(p.kind)) card(p);
     } catch (e) { /* rien à montrer */ }
   }
   U.signatureAfterMap = () => run(0);

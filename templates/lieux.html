@@ -168,7 +168,7 @@
             </div>
           </div>
           <div class="field" id="dep-field" hidden>
-            <label class="field__label" for="dep-select">Département</label>
+            <label class="field__label" for="dep-select" id="dep-label">Département</label>
             <select class="select" id="dep-select"></select>
           </div>
         </div>
@@ -237,7 +237,8 @@
   const norm = (t) => String(t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[-'’]/g, ' ');
   const dateTxt = (iso) => new Date(iso + 'T12:00:00').toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' });
   const monthTxt = (iso) => new Date(iso + 'T12:00:00').toLocaleDateString('fr-FR', { month: 'short', year: 'numeric' }).replace('.', '');
-  const wikiUrl = (w) => !w ? null : w.startsWith('fr:') ? 'https://fr.wikipedia.org/wiki/' + encodeURIComponent(w.slice(3).replace(/ /g, '_')) : 'https://www.wikidata.org/wiki/' + w;
+  const isBE = (code) => String(code || '').startsWith('BE');
+  const wikiUrl = (w) => !w ? null : /^(fr|nl):/.test(w) ? `https://${w.slice(0, 2)}.wikipedia.org/wiki/` + encodeURIComponent(w.slice(3).replace(/ /g, '_')) : 'https://www.wikidata.org/wiki/' + w;
   const plural = (n, s, p) => (n > 1 ? p : s);
 
   /* ---------- Carte ---------- */
@@ -269,13 +270,18 @@
     const mine = new Set(d.departements.map((r) => r.code));
     // Rangés par numéro, comme sur la carte (2A et 2B entre 19 et 21, outre-mer à la fin)
     const depKey = (c) => (c === '2A' ? 20.1 : c === '2B' ? 20.2 : parseFloat(c) || 999);
-    const byNum = (list) => [...list].sort((a, b) => depKey(a.code) - depKey(b.code));
-    const opt = (r, txt) => `<option value="${esc(r.code)}">${esc(r.code)} · ${esc(r.name)}${txt}</option>`;
+    // Provinces belges après les départements, rangées par nom
+    const byNum = (list) => [...list].sort((a, b) => (isBE(a.code) - isBE(b.code)) || (isBE(a.code) ? a.name.localeCompare(b.name, 'fr') : depKey(a.code) - depKey(b.code)));
+    const opt = (r, txt) => `<option value="${esc(r.code)}">${isBE(r.code) ? '' : `${esc(r.code)} · `}${esc(r.name)}${txt}</option>`;
     const autres = byNum((d.tous || []).filter((r) => !mine.has(r.code)));
+    const grp = (label, list) => (list.length ? `<optgroup label="${label}">${list.map((r) => opt(r, '')).join('')}</optgroup>` : '');
+    const vos = byNum(d.departements);
     // Sans le compteur : il est déjà affiché juste en dessous, et la case resterait trop étroite pour tout montrer
-    $('dep-select').innerHTML = (d.departements.length ? `<optgroup label="Vos départements">${byNum(d.departements).map((r) => opt(r, '')).join('')}</optgroup>` : '')
-      + (autres.length ? `<optgroup label="Autres départements">${autres.map((r) => opt(r, '')).join('')}</optgroup>` : '');
+    $('dep-select').innerHTML = grp('Vos départements', vos.filter((r) => !isBE(r.code))) + grp('Vos provinces', vos.filter((r) => isBE(r.code)))
+      + grp('Autres départements', autres.filter((r) => !isBE(r.code))) + grp('Autres provinces', autres.filter((r) => isBE(r.code)));
     $('dep-field').hidden = (d.departements.length + autres.length) < 2;
+    const toutes = [...d.departements, ...autres], nbe = toutes.filter((r) => isBE(r.code)).length;
+    $('dep-label').textContent = !nbe ? 'Département' : nbe === toutes.length ? 'Province' : 'Département ou province';
     if (d.absent) Unlock.toast(`Les lieux de ${d.absent.name} ne sont pas encore calculés. Ils arriveront avec la mise à jour mensuelle.`);
 
     const soon = [];
@@ -283,7 +289,7 @@
       $('content').hidden = true;
       soon.push(d.sans_donnees.length
         ? `<b>Les lieux arrivent bientôt.</b> Ils sont calculés chaque mois à partir d'OpenStreetMap. En attendant, ils ne sont pas encore disponibles pour : ${d.sans_donnees.map((r) => esc(r.name)).join(', ')}.`
-        : 'Aucune sortie dans une commune française pour le moment. Cherchez une commune ci-dessus pour découvrir ses lieux.');
+        : 'Aucune sortie dans une commune de France ou de Belgique pour le moment. Cherchez une commune ci-dessus pour découvrir ses lieux.');
     } else if (d.sans_donnees.length) {
       soon.push(`Pas encore de lieux pour : ${d.sans_donnees.map((r) => esc(r.name)).join(', ')}. Ils arriveront avec la prochaine mise à jour mensuelle.`);
     }
@@ -311,10 +317,12 @@
   function renderAll() {
     const d = S.data, cats = d.categories, xs = scoped(), [got, tot] = stats(xs);
     const comName = S.com ? (d.commune && d.commune.code === S.com ? d.commune.name : d.dep.communes[S.com]) : null;
-    const depName = `${d.dep.name} (${d.dep.code})`;
+    const depName = isBE(d.dep.code) ? d.dep.name : `${d.dep.name} (${d.dep.code})`;
+    const kind = d.dep.kind || 'département', Kind = kind[0].toUpperCase() + kind.slice(1);
+    const tout = kind === 'département' ? 'tout le département' : `toute la ${kind}`;
     $('scope').innerHTML = S.com
-      ? `<span class="lx-kind">Commune</span><span>${esc(comName)}</span><button type="button" class="lx-scope__clear" id="scope-clear">× Voir tout le département</button>`
-      : `<span class="lx-kind">Département</span><span>${esc(depName)}</span>`;
+      ? `<span class="lx-kind">Commune</span><span>${esc(comName)}</span><button type="button" class="lx-scope__clear" id="scope-clear">× Voir ${tout}</button>`
+      : `<span class="lx-kind">${Kind}</span><span>${esc(depName)}</span>`;
     $('k-got').textContent = fmt(got);
     $('k-total').textContent = `/ ${fmt(tot)} ${plural(tot, 'lieu débloqué', 'lieux débloqués')}`;
     $('k-bar').style.width = (tot ? got / tot * 100 : 0) + '%';
@@ -326,9 +334,10 @@
     // Les trois échelles, chacune avec son propre total. Cliquer sur « Département » quitte la commune.
     const lv = [];
     if (S.com) lv.push(['Commune', comName, got, tot, true, null]);
-    lv.push(['Département', depName, dg, dt, !S.com, S.com ? 'dep' : null]);
-    lv.push(['France', 'Tous les départements', d.france.collected, d.france.total, false, null]);
-    $('levels').innerHTML = lv.map(([k, n, g, t, cur, act]) => `<${act ? `button type="button" data-level="${act}" title="Voir tout le département"` : 'div'} class="lx-level${cur ? ' is-current' : ''}"${cur ? ' aria-current="true"' : ''}>`
+    lv.push([Kind, depName, dg, dt, !S.com, S.com ? 'dep' : null]);
+    const P = isBE(d.dep.code) ? ((d.pays || {}).BE || { collected: 0, total: 0 }) : ((d.pays || {}).FR || d.france);
+    lv.push([isBE(d.dep.code) ? 'Belgique' : 'France', isBE(d.dep.code) ? 'Toutes les provinces' : 'Tous les départements', P.collected, P.total, false, null]);
+    $('levels').innerHTML = lv.map(([k, n, g, t, cur, act]) => `<${act ? `button type="button" data-level="${act}" title="Voir ${tout}"` : 'div'} class="lx-level${cur ? ' is-current' : ''}"${cur ? ' aria-current="true"' : ''}>`
       + `<i>${k}${cur ? ' · affiché' : ''}</i><span title="${esc(n)}">${esc(n)}</span><b>${fmt(g)} <small>/ ${fmt(t)}</small></b></${act ? 'button' : 'div'}>`).join('');
     $('chips-title').textContent = `Par catégorie · ${S.com ? comName : depName}`;
 
@@ -352,7 +361,7 @@
     $('lx-note').textContent = S.tab === 'on' ? (on.length ? 'Les plus récents en premier' : '')
       : (off.length ? (S.data.dep.lieux.some((l) => l[DATE]) ? 'Les plus proches de vos lieux débloqués en premier' : 'Classés par commune') : '');
     const xsAll = scoped();
-    $('list-title').innerHTML = `Lieux · ${esc(S.com ? (S.data.commune && S.data.commune.code === S.com ? S.data.commune.name : communes[S.com]) : `${d.dep.name} (${d.dep.code})`)} <small>${fmt(xsAll.length)}</small>`;
+    $('list-title').innerHTML = `Lieux · ${esc(S.com ? (S.data.commune && S.data.commune.code === S.com ? S.data.commune.name : communes[S.com]) : (isBE(d.dep.code) ? d.dep.name : `${d.dep.name} (${d.dep.code})`))} <small>${fmt(xsAll.length)}</small>`;
     const shown = list.slice(0, S.limit);
     $('items').innerHTML = shown.map((l) => {
       const c = cats[l[CAT]] || { icon: 'pin', label: '' };
@@ -509,8 +518,8 @@
   function closeSugg() { sugg.hidden = true; inp.setAttribute('aria-expanded', 'false'); sIdx = -1; }
   function showSugg(items, q) {
     sItems = items; sIdx = -1;
-    sugg.innerHTML = items.length ? items.map((c, i) => `<li role="option" id="sg-${i}" data-i="${i}" aria-selected="false"><span><b>${esc(c.name)}</b><small>${esc(c.dep_name)} (${esc(c.dep)})</small></span><em>${fmt(c.lieux)} ${plural(c.lieux, 'lieu', 'lieux')}</em></li>`).join('')
-      : `<li class="lx-sugg__none">${q.length < 2 ? 'Tapez au moins 2 lettres' : 'Aucune commune trouvée. Les lieux de ce département ne sont peut-être pas encore calculés.'}</li>`;
+    sugg.innerHTML = items.length ? items.map((c, i) => `<li role="option" id="sg-${i}" data-i="${i}" aria-selected="false"><span><b>${esc(c.name)}</b><small>${esc(c.dep_name)}${isBE(c.dep) ? ' · Belgique' : ` (${esc(c.dep)})`}</small></span><em>${fmt(c.lieux)} ${plural(c.lieux, 'lieu', 'lieux')}</em></li>`).join('')
+      : `<li class="lx-sugg__none">${q.length < 2 ? 'Tapez au moins 2 lettres' : 'Aucune commune trouvée. Les lieux de cette zone ne sont peut-être pas encore calculés.'}</li>`;
     sugg.hidden = false; inp.setAttribute('aria-expanded', 'true');
   }
   function pick(c) {

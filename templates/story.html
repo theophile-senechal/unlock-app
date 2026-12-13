@@ -226,13 +226,19 @@
   <div class="field"><span class="field__label" id="kind-l">Format</span>
     <div class="seg seg--block" role="group" aria-labelledby="kind-l">
       <button type="button" class="seg__btn" data-kind="commune" aria-pressed="true">Commune</button>
-      <button type="button" class="seg__btn" data-kind="dep" aria-pressed="false">Département</button>
-      <button type="button" class="seg__btn" data-kind="france" aria-pressed="false">France</button>
+      <button type="button" class="seg__btn" data-kind="dep" aria-pressed="false" id="kind-dep">Département</button>
+      <button type="button" class="seg__btn" data-kind="france" aria-pressed="false" id="kind-fr">France</button>
     </div>
   </div>
   <div class="field" id="field-dep" hidden>
-    <label class="field__label" for="dep-select">Département</label>
+    <label class="field__label" for="dep-select" id="dep-select-l">Département</label>
     <select class="select" id="dep-select"></select>
+  </div>
+  <div class="field" id="field-pays" hidden><span class="field__label" id="pays-l">Pays</span>
+    <div class="seg seg--block" role="group" aria-labelledby="pays-l">
+      <button type="button" class="seg__btn" data-spays="FR" aria-pressed="true">France</button>
+      <button type="button" class="seg__btn" data-spays="BE" aria-pressed="false">Belgique</button>
+    </div>
   </div>
   <div class="field" id="field-city">
     <label class="field__label" for="city-input">Commune</label>
@@ -318,7 +324,7 @@
 (function () {
   const $ = (id) => document.getElementById(id);
   const THEMES = { bordeaux: ['#FF5A6E', '#8A0920', '#3A0410'], ocean: ['#5AB4FF', '#0B3A66', '#06213B'], foret: ['#5BE38F', '#0B5C2C', '#05301A'] };
-  let theme = 'bordeaux', data = null, first = true, kind = 'commune', depCode = null;
+  let theme = 'bordeaux', data = null, first = true, kind = 'commune', depCode = null, pays = 'FR';
   const depGeo = {};
 
   /* Settings placement */
@@ -491,28 +497,40 @@
     if (center) { map.invalidateSize(); map.fitBounds(poly.getBounds(), { paddingTopLeft: [30, 60], paddingBottomRight: [30, bottomSpace()] }); }
   }
 
-  /* ---------- Story « Département » ---------- */
+  /* ---------- Story « Département » (ou province belge) ---------- */
   const deps = () => (data && data.departements) || [];
+  const paysOf = (code) => (String(code || '').startsWith('BE') ? 'BE' : 'FR');
+  const paysList = () => { const s = new Set(deps().map((d) => paysOf(d.code))); return ['FR', 'BE'].filter((p) => s.has(p)); };
+  const PN = { FR: 'France', BE: 'Belgique' };
+  const zoneDu = (code) => (code === 'BEBRU' ? 'de la région' : paysOf(code) === 'BE' ? 'de la province' : 'du département');
   function fillDeps() {
-    const sel = $('dep-select'), list = deps();
-    sel.innerHTML = list.length ? list.map((d) => `<option value="${Unlock.esc(d.code)}">${Unlock.esc(d.name)} (${Unlock.esc(d.code)}) · ${Unlock.fmt(d.visited)}/${Unlock.fmt(d.total)}</option>`).join('')
+    const sel = $('dep-select'), list = deps(), l = paysList();
+    sel.innerHTML = list.length ? list.map((d) => `<option value="${Unlock.esc(d.code)}">${Unlock.esc(d.name)}${paysOf(d.code) === 'BE' ? '' : ` (${Unlock.esc(d.code)})`} · ${Unlock.fmt(d.visited)}/${Unlock.fmt(d.total)}</option>`).join('')
       : '<option value="">Aucun département pour l\u2019instant</option>';
     if (!list.some((d) => d.code === depCode)) depCode = list.length ? list[0].code : null;
     sel.value = depCode || '';
+    // Libellés selon les pays de l'athlète : « France », « Belgique » ou « Pays » ; « Département » ou « Province »
+    $('kind-fr').textContent = l.length > 1 ? 'Pays' : PN[l[0] || 'FR'];
+    $('kind-dep').textContent = l.length === 1 && l[0] === 'BE' ? 'Province' : 'Département';
+    $('dep-select-l').textContent = l.length > 1 ? 'Département ou province' : l[0] === 'BE' ? 'Province' : 'Département';
+    if (!l.includes(pays)) pays = l[0] || 'FR';
+    document.querySelectorAll('[data-spays]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.spays === pays)));
   }
   function setKind(k) {
     kind = k;
     document.querySelectorAll('[data-kind]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.kind === k)));
     const fr = k === 'france', dep = k === 'dep' || fr;   // dep : dessin SVG sans fond de carte (département ou France)
     $('field-dep').hidden = k !== 'dep'; $('field-city').hidden = dep; $('field-grid').hidden = dep;
+    $('field-pays').hidden = !(fr && paysList().length > 1);
+    const be = fr ? pays === 'BE' : paysOf(depCode) === 'BE';
     document.querySelectorAll('.set-tip').forEach((t) => (t.hidden = dep));
-    $('show-city-l').textContent = fr ? 'Titre « Ma France »' : dep ? 'Nom du département' : 'Nom de la commune';
-    $('show-kpi-l').textContent = fr ? 'Chiffres (communes et départements)' : dep ? 'Chiffres (% et communes)' : 'Chiffres (% et blocs)';
+    $('show-city-l').textContent = fr ? `Titre « Ma ${PN[pays]} »` : dep ? (be ? 'Nom de la province' : 'Nom du département') : 'Nom de la commune';
+    $('show-kpi-l').textContent = fr ? (be ? 'Chiffres (communes et provinces)' : 'Chiffres (communes et départements)') : dep ? 'Chiffres (% et communes)' : 'Chiffres (% et blocs)';
     $('story-card').classList.toggle('is-dep', dep);
     $('story-dep').toggleAttribute('hidden', !dep);
     $('stage-zoom').hidden = dep;   // élément SVG : .hidden n'existe pas, on passe par l'attribut
-    $('sc-lbl1').textContent = fr ? 'communes explorées' : dep ? 'du département' : 'explorés';
-    $('sc-lbl2').textContent = fr ? 'départements' : dep ? 'communes explorées' : 'blocs';
+    $('sc-lbl1').textContent = fr ? 'communes explorées' : dep ? zoneDu(depCode) : 'explorés';
+    $('sc-lbl2').textContent = fr ? (be ? 'provinces' : 'départements') : dep ? 'communes explorées' : 'blocs';
     $('sc-grid').hidden = k === 'dep';
     if (!dep) { map.invalidateSize(); }
     draw(true);
@@ -522,6 +540,7 @@
     const nameEl = $('sc-city');
     if (!d) { svg.innerHTML = ''; nameEl.textContent = 'Votre département'; $('sc-pct').textContent = '–'; $('sc-blocks').textContent = '–'; return; }
     const name = d.name;
+    $('sc-lbl1').textContent = zoneDu(d.code);
     nameEl.textContent = name; fitTitle(nameEl);
     $('sc-pct').textContent = Unlock.fmt(d.percent, d.percent > 0 && d.percent < 10 ? 1 : 0) + '\u00a0%';
     $('sc-blocks').innerHTML = `${Unlock.fmt(d.visited)}<small>/${Unlock.fmt(d.total)}</small>`;
@@ -555,26 +574,28 @@
       (geo.outline || []).map((poly) => `<path d="${'M' + poly[0].map(([la, lo]) => P(la, lo)).join('L') + 'Z'}" fill="none" stroke="rgba(255,255,255,.7)" stroke-width="1.6" stroke-linejoin="round"/>`).join('');
   }
   /* ---------- Story « Ma France » : les départements de métropole, coloriés selon le % de communes explorées ---------- */
-  let frGeo = null;
+  const frGeoBy = {};
   async function drawFrance() {
-    const svg = $('story-dep'), nameEl = $('sc-city'), list = deps(), F = (data && data.france) || {};
-    nameEl.textContent = 'Ma France'; fitTitle(nameEl);
+    const p = pays, svg = $('story-dep'), nameEl = $('sc-city'), list = deps().filter((d) => paysOf(d.code) === p);
+    const F = ((data && data.pays) || {})[p] || (p === 'FR' ? (data && data.france) || {} : {});
+    nameEl.textContent = `Ma ${PN[p]}`; fitTitle(nameEl);
     const visited = list.reduce((a, d) => a + d.visited, 0), at100 = F.at100 != null ? F.at100 : list.reduce((a, d) => a + d.at100, 0);
-    $('sc-pct').innerHTML = `${Unlock.fmt(visited)}<small>/${Unlock.fmt(F.communes || 34935)}</small>`;
-    $('sc-blocks').innerHTML = `${Unlock.fmt(list.length)}<small>/${Unlock.fmt(F.departements || 101)}</small>`;
+    $('sc-pct').innerHTML = `${Unlock.fmt(visited)}<small>/${Unlock.fmt(F.communes || (p === 'BE' ? 565 : 34935))}</small>`;
+    $('sc-blocks').innerHTML = `${Unlock.fmt(list.length)}<small>/${Unlock.fmt(F.zones || F.departements || (p === 'BE' ? 11 : 101))}</small>`;
     // Sous-ligne seulement s'il y a au moins une commune à 100 %
     $('sc-grid').textContent = at100 ? `dont ${Unlock.fmt(at100)} commune${at100 > 1 ? 's' : ''} à 100${'\u00a0'}%` : '';
     $('sc-grid').hidden = !at100;
     // Au plus 40 essais (environ une minute) : ensuite on dessine ce qui est déjà calculé
+    let frGeo = frGeoBy[p];
     for (let tries = 0; (!frGeo || !frGeo.complete) && tries < 40; tries++) {
-      stageBusy(true, 'Chargement de la carte de France', '');
-      try { frGeo = await Unlock.getJSON('/api/france/geo?v=1'); }
-      catch (e) { stageBusy(false); if (e.message !== 'auth') Unlock.toast('Carte de France indisponible pour le moment.'); return; }
+      stageBusy(true, p === 'BE' ? 'Chargement de la carte de Belgique' : 'Chargement de la carte de France', '');
+      try { frGeo = frGeoBy[p] = await Unlock.getJSON(p === 'BE' ? '/api/france/geo?v=1&pays=BE' : '/api/france/geo?v=1'); }
+      catch (e) { stageBusy(false); if (e.message !== 'auth') Unlock.toast(`Carte ${p === 'BE' ? 'de Belgique' : 'de France'} indisponible pour le moment.`); return; }
       if (!frGeo.complete) await new Promise((r) => setTimeout(r, 1500));   // première fois : contours calculés par paquets
-      if (kind !== 'france') { stageBusy(false); return; }
+      if (kind !== 'france' || pays !== p) { stageBusy(false); return; }
     }
     stageBusy(false);
-    if (kind !== 'france' || !frGeo) return;
+    if (kind !== 'france' || pays !== p || !frGeo) return;
     const [light] = THEMES[theme];
     const byDep = {}; list.forEach((d) => { byDep[d.code] = d.percent; });
     let minLa = 90, maxLa = -90, minLo = 180, maxLo = -180;
@@ -595,10 +616,16 @@
       vis.map((g) => `<path d="${path(g.shape)}" fill="${light}" fill-opacity="${alpha(byDep[g.code])}" stroke="rgba(18,16,20,.55)" stroke-width="1" stroke-linejoin="round"/>`).join('');
   }
   document.querySelectorAll('[data-kind]').forEach((b) => b.addEventListener('click', () => { if (b.dataset.kind !== kind) { Unlock.track('story_format', { d: b.dataset.kind }); setKind(b.dataset.kind); } }));
-  $('dep-select').addEventListener('change', (e) => { depCode = e.target.value; draw(true); if (!mq.matches) setTimeout(() => Unlock.closeSheet('sheet-studio'), 150); });
+  $('dep-select').addEventListener('change', (e) => { depCode = e.target.value; setKind('dep'); if (!mq.matches) setTimeout(() => Unlock.closeSheet('sheet-studio'), 150); });
+  document.querySelectorAll('[data-spays]').forEach((b) => b.addEventListener('click', () => {
+    if (b.dataset.spays === pays) return;
+    pays = b.dataset.spays; Unlock.track('story_format', { d: 'pays_' + pays.toLowerCase() });
+    document.querySelectorAll('[data-spays]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+    setKind('france');
+  }));
 
   function fileName() {
-    const label = kind === 'france' ? 'ma-france' : kind === 'dep' ? ((deps().find((x) => x.code === depCode) || {}).name || 'departement') : ($('city-select').value || 'ville');
+    const label = kind === 'france' ? (pays === 'BE' ? 'ma-belgique' : 'ma-france') : kind === 'dep' ? ((deps().find((x) => x.code === depCode) || {}).name || 'departement') : ($('city-select').value || 'ville');
     return `unlock-story-${label.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/gi, '-')}.png`;
   }
   /* Image 900 × 1600 px de l'aperçu : 'png' (adresse data:) pour le téléchargement, 'blob' pour le partage */

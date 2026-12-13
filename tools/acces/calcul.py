@@ -1,4 +1,4 @@
-"""Blocs inaccessibles d'un département, à partir d'un fichier OpenStreetMap (.osm.pbf).
+"""Blocs inaccessibles d'un département (ou de la Belgique entière), à partir d'un fichier OpenStreetMap (.osm.pbf).
 
     python tools/acces/calcul.py <fichier.osm.pbf ou URL> <dossier_sortie>
 
@@ -8,6 +8,8 @@ Produit <dossier_sortie>/<nom du fichier>.pkl, pour chaque taille (100, 250 m) :
   - les blocs accessibles hors de ces communes (bordure), pour les départements voisins.
 La fusion combine tous les fichiers : un bloc n'est inaccessible que si aucun ne trouve de voie.
 Il contient aussi les lieux historiques et culturels à collectionner (voir lieux_osm.py) et le nom des communes.
+Belgique : communes = admin_level 8 avec ref:INS, codées « BE » + code INS, regroupées en provinces (acces.zone_of).
+Le contour des communes belges est gardé (simplifié à ~5 m) pour l'import dans Supabase depuis l'admin.
 """
 import os, sys, time, tempfile, urllib.request, shutil, pickle
 from collections import Counter
@@ -72,7 +74,15 @@ def _noms_departements():
 
 
 def dep_of(code):
-    return code[:3] if code.startswith('97') else code[:2]
+    return acces.zone_of(code)
+
+
+def code_commune(t):
+    """Code de la commune d'un contour OpenStreetMap : INSEE (France) ou « BE » + INS (Belgique), sinon None."""
+    if t.get('boundary') != 'administrative' or t.get('admin_level') != '8': return None
+    if t.get('ref:INSEE'): return t.get('ref:INSEE')
+    ins = (t.get('ref:INS') or '').strip()
+    return 'BE' + ins if ins.isdigit() and len(ins) == 5 else None
 
 
 def lire(path):
@@ -109,10 +119,12 @@ def lire(path):
             if zone_fermee(t):
                 try: fermees.append(shapely.wkb.loads(wkb.create_multipolygon(o), hex=True))
                 except Exception: pass
-            elif t.get('boundary') == 'administrative' and t.get('admin_level') == '8' and t.get('ref:INSEE'):
+            elif code_commune(t):
+                code = code_commune(t)
                 try:
-                    communes[t.get('ref:INSEE')] = shapely.wkb.loads(wkb.create_multipolygon(o), hex=True)
-                    noms[t.get('ref:INSEE')] = t.get('name') or t.get('ref:INSEE')
+                    communes[code] = shapely.wkb.loads(wkb.create_multipolygon(o), hex=True)
+                    # Belgique : nom français quand il existe (Anvers, Bruxelles), sinon le nom local
+                    noms[code] = (t.get('name:fr') if code.startswith('BE') else None) or t.get('name') or code
                 except Exception: pass
             if 'name' in t and not t.get('boundary'):
                 c = lieux_osm.classer(t)
@@ -129,7 +141,7 @@ def lire(path):
 
 def _lieu(oid, t, c, lat, lon, r):
     return {'id': oid, 'lat': round(lat, 5), 'lon': round(lon, 5), 'r': int(r), 'cat': c[0], 'mh': bool(c[1]),
-            'nom': t['name'].strip()[:120], 'wiki': lieux_osm.wiki_of(t)}
+            'nom': (t.get('name:fr') or t['name']).strip()[:120], 'wiki': lieux_osm.wiki_of(t)}   # Bruxelles : nom français
 
 
 def lieux_par_commune(lieux, communes):
@@ -200,6 +212,9 @@ def main(src, outdir):
     principal = _noms_departements().get(_norm(nom_src))
     if principal not in par_dep:
         principal = max(par_dep, key=lambda d: sum(g.area for g in par_dep[d]))
+    # Fichier de la Belgique entière : toutes ses provinces sont « principales »
+    be = sorted(d for d in par_dep if str(d).startswith('BE'))
+    if be and (_norm(nom_src) in ('belgium', 'belgique') or str(principal).startswith('BE')): principal = be
     res = {}
     for size in SIZES:
         dlat = size / acces.M_PER_DEG
@@ -218,6 +233,9 @@ def main(src, outdir):
     with open(os.path.join(outdir, f'{nom_fichier}.pkl'), 'wb') as fh:
         pickle.dump({'source': src, 'principal': principal, 'communes': {d: len(g) for d, g in par_dep.items()}, 'cles': res,
                      'noms': noms, 'lieux': lieux,
+                     # Contours des communes belges (import dans Supabase depuis l'admin), simplifiés à ~5 m
+                     'contours': {c: shapely.geometry.mapping(shapely.simplify(g, 0.00005, preserve_topology=True))
+                                  for c, g in communes.items() if c.startswith('BE')},
                      # Emprise de chaque commune (sud, ouest, nord, est) pour centrer la carte après une recherche
                      'emprises': {c: tuple(round(v, 4) for v in (g.bounds[1], g.bounds[0], g.bounds[3], g.bounds[2]))
                                   for c, g in communes.items()}}, fh)

@@ -400,7 +400,7 @@
       if (!items.length) {
         list.innerHTML = `<li class="dv-none" role="option" aria-disabled="true">Aucune de vos communes ne commence par « ${esc(q)} »</li>`;
       } else {
-        list.innerHTML = items.map((c, i) => `<li role="option" id="dv-o${i}" data-i="${i}" aria-selected="false"><b>${highlight(c.name, q)}</b><small><span>${esc(c.dep_name)}</span><i> (${esc(c.dep)})</i></small></li>`).join('');
+        list.innerHTML = items.map((c, i) => `<li role="option" id="dv-o${i}" data-i="${i}" aria-selected="false"><b>${highlight(c.name, q)}</b><small><span>${esc(c.dep_name)}</span><i>${String(c.dep || '').startsWith('BE') ? ' · Belgique' : ` (${esc(c.dep)})`}</i></small></li>`).join('');
       }
       list.hidden = false; inp.setAttribute('aria-expanded', 'true'); typing(true);
       active = items.length ? 0 : -1; mark();

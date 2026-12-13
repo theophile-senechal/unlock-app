@@ -62,7 +62,7 @@ LINKEDIN_URL = 'https://www.linkedin.com/in/th%C3%A9ophile-s%C3%A9n%C3%A9chal-51
 # Dons (facultatif) : lien de la page Ko-fi. Vide = rien ne s'affiche dans l'app.
 KOFI_URL = os.getenv('KOFI_URL', '').strip()
 if KOFI_URL and not KOFI_URL.startswith('https://'): KOFI_URL = ''
-ASSET_VERSION = '2026.12.12a'
+ASSET_VERSION = '2026.12.13a'
 
 # Utilisateurs actifs = au moins une connexion sur cette période (affiché sur la page de connexion)
 ACTIVE_WINDOW_DAYS = 31
@@ -1189,23 +1189,48 @@ DEPARTEMENTS = {
     '91': 'Essonne', '92': 'Hauts-de-Seine', '93': 'Seine-Saint-Denis', '94': 'Val-de-Marne', '95': "Val-d'Oise",
     '971': 'Guadeloupe', '972': 'Martinique', '973': 'Guyane', '974': 'La Réunion', '976': 'Mayotte',
 }
+# Belgique : provinces et Région de Bruxelles-Capitale (codes d'après acces.zone_of, à partir du code INS)
+PROVINCES = {
+    'BEVAN': 'Anvers', 'BEVLI': 'Limbourg', 'BEVOV': 'Flandre-Orientale', 'BEVWV': 'Flandre-Occidentale',
+    'BEVBR': 'Brabant flamand', 'BEWBR': 'Brabant wallon', 'BEWHT': 'Hainaut', 'BEWLG': 'Liège',
+    'BEWLX': 'Luxembourg', 'BEWNA': 'Namur', 'BEBRU': 'Bruxelles-Capitale',
+}
+ZONES = {**DEPARTEMENTS, **PROVINCES}   # départements et provinces : nom d'après le code
+PAYS = {'FR': 'France', 'BE': 'Belgique'}
+COMMUNE_RE = r'(?:[0-9AB]{5}|BE\d{5})'   # code INSEE, ou « BE » + code INS belge
+pays_of = acces.pays_of
+
+def zones_of_pays(pays):
+    """Zones affichées dans la vue Pays (départements de métropole, ou provinces)."""
+    return [c for c in PROVINCES] if pays == 'BE' else [c for c in DEPARTEMENTS if not c.startswith('97')]
+
+def zone_kind(code):
+    """« département », « province » ou « région » (Bruxelles-Capitale)."""
+    return 'région' if code == 'BEBRU' else 'province' if pays_of(code) == 'BE' else 'département'
+
 DEP_MIN_COMMUNES = 5          # minimum de communes visitées pour être classé au % (évite « Paris = 100 % »)
 _DEP_TOTALS = {}              # nombre de communes par département (donnée publique, gardée en mémoire)
 _DEP_GEO = {}                 # contours simplifiés par département (donnée publique)
 
 def dep_of(code):
-    if not code: return None
-    code = str(code)
-    return code[:3] if code.startswith('97') else code[:2]
+    """Département (France) ou province (Belgique) d'une commune."""
+    return acces.zone_of(code)
 
+_DEP_TOTALS_AT = [0.0]
 def dep_totals():
+    if _DEP_TOTALS and time.time() - _DEP_TOTALS_AT[0] > 900:
+        _DEP_TOTALS.clear()
     if not _DEP_TOTALS and DB_URL:
+        _DEP_TOTALS_AT[0] = time.time()
         try:
             with _engine().connect() as conn:
                 rows = conn.execute(text("""
-                    SELECT CASE WHEN code_insee LIKE '97%' THEN left(code_insee, 3) ELSE left(code_insee, 2) END AS dep, count(*) AS n
+                    SELECT CASE WHEN code_insee LIKE 'BE%' THEN left(code_insee, 4) WHEN code_insee LIKE '97%' THEN left(code_insee, 3)
+                                ELSE left(code_insee, 2) END AS p, count(DISTINCT code_insee) AS n
                     FROM communes WHERE code_insee IS NOT NULL GROUP BY 1"""))
-                _DEP_TOTALS.update({r.dep: int(r.n) for r in rows})
+                for r in rows:   # Belgique : préfixes de 1 ou 2 chiffres regroupés en provinces
+                    z = acces.zone_of(r.p + '000') if r.p.startswith('BE') else r.p
+                    if z: _DEP_TOTALS[z] = _DEP_TOTALS.get(z, 0) + int(r.n)
         except Exception as e:
             print(f"Erreur comptage départements: {e}")
     return _DEP_TOTALS
@@ -1220,7 +1245,7 @@ def departements_summary(cities):
     out = []
     for dep, cs in by_dep.items():
         total = max(totals.get(dep, 0), len(cs))
-        out.append({"code": dep, "name": DEPARTEMENTS.get(dep, dep), "visited": len(cs), "total": total,
+        out.append({"code": dep, "name": ZONES.get(dep, dep), "pays": pays_of(dep), "kind": zone_kind(dep), "visited": len(cs), "total": total,
                     "percent": round(len(cs) / total * 100, 1),
                     "at100": sum(1 for c in cs if c['stats']['percent'] >= 100),
                     "over50": sum(1 for c in cs if c['stats']['percent'] >= 50)})
@@ -1265,27 +1290,31 @@ def _clean_outline(geojson, eps=0.0003, simp=0.0004):
 _FRANCE_GEO = {}
 FRANCE_GEO_BUDGET_S = 3.5   # reste sous la limite de temps de Vercel, même avec un gros département en cours
 def _france_codes():
-    return [c for c in DEPARTEMENTS if not c.startswith('97')]
+    return zones_of_pays('FR')
 
 @app.route('/api/france/geo')
 def france_geo():
-    codes = _france_codes()
-    if len(_FRANCE_GEO) < len(codes) and DB_URL:
+    """Contours des départements de métropole, ou des provinces belges avec ?pays=BE."""
+    pays = 'BE' if request.args.get('pays') == 'BE' else 'FR'
+    codes = zones_of_pays(pays)
+    if any(not _FRANCE_GEO.get(c) for c in codes) and DB_URL:
         try:
             with _engine().connect() as conn:
                 for r in conn.execute(text("SELECT key, value FROM app_kv WHERE key LIKE 'geo_dep:%'")):
-                    _FRANCE_GEO[r.key.split(':', 1)[1]] = r.value
+                    if r.value: _FRANCE_GEO[r.key.split(':', 1)[1]] = r.value
         except Exception as e:
             print(f"Contours France (lecture) : {e}")
         t0 = time.time()
-        for code in [c for c in codes if c not in _FRANCE_GEO]:
+        for code in [c for c in codes if not _FRANCE_GEO.get(c)]:
             if time.time() - t0 > FRANCE_GEO_BUDGET_S: break
             try:
                 with _engine().connect() as conn:
                     g = conn.execute(text("""
                         SELECT ST_AsGeoJSON(ST_SimplifyPreserveTopology(ST_Union(ST_SimplifyPreserveTopology(geometry, 0.001)), 0.003), 4) AS g
-                        FROM communes WHERE code_insee LIKE :p"""), {"p": code + '%'}).scalar()
-                if not g: continue
+                        FROM communes WHERE code_insee LIKE ANY(:p)"""), {"p": acces.zone_prefixes(code)}).scalar()
+                if not g:
+                    _FRANCE_GEO[code] = []   # aucune commune en base pour cette zone (pas encore importée) : on n'attend pas
+                    continue
                 clean = _clean_outline(g, eps=0.002, simp=0.004)
                 rings = _rings_latlon(clean or g)
                 _FRANCE_GEO[code] = rings
@@ -1293,10 +1322,12 @@ def france_geo():
             except Exception as e:
                 print(f"Contours France ({code}) : {e}")
                 break
-    deps = [{"code": c, "name": DEPARTEMENTS[c], "shape": _FRANCE_GEO[c]} for c in codes if c in _FRANCE_GEO]
-    done = len(deps) == len(codes)
+    done = all(c in _FRANCE_GEO for c in codes)
+    deps = [{"code": c, "name": ZONES[c], "shape": _FRANCE_GEO[c]} for c in codes if _FRANCE_GEO.get(c)]
     resp = make_response(jsonify({"departements": deps, "complete": done}))
-    resp.headers['Cache-Control'] = ('public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400' if done
+    # Cache long seulement si toutes les zones ont un contour (pas avant l'import des communes belges)
+    full = done and len(deps) == len(codes)
+    resp.headers['Cache-Control'] = ('public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400' if full
                                      else 'no-store')
     return resp
 
@@ -1305,23 +1336,27 @@ def departement_geo(dep):
     """Contours simplifiés de toutes les communes d'un département. Donnée publique (geo.api.gouv.fr) :
     aucune donnée Strava, donc mise en cache longue durée par le CDN de Vercel."""
     dep = dep.upper()
-    if dep not in DEPARTEMENTS: return jsonify({"error": "Département inconnu"}), 404
+    if dep not in ZONES: return jsonify({"error": "Département inconnu"}), 404
     if dep not in _DEP_GEO:
         if not DB_URL: return jsonify({"error": "Base indisponible"}), 503
         try:
             with _engine().connect() as conn:
                 rows = conn.execute(text("""
                     SELECT code_insee, nom_commune, ST_AsGeoJSON(ST_SimplifyPreserveTopology(geometry, 0.0004), 5) AS g
-                    FROM communes WHERE code_insee LIKE :p"""), {"p": dep + '%'}).fetchall()
+                    FROM communes WHERE code_insee LIKE ANY(:p)"""), {"p": acces.zone_prefixes(dep)}).fetchall()
                 outline = conn.execute(text("""
                     SELECT ST_AsGeoJSON(ST_SimplifyPreserveTopology(ST_Union(geometry), 0.0008), 5) AS g
-                    FROM communes WHERE code_insee LIKE :p"""), {"p": dep + '%'}).scalar()
+                    FROM communes WHERE code_insee LIKE ANY(:p)"""), {"p": acces.zone_prefixes(dep)}).scalar()
         except Exception as e:
             print(f"Erreur contours département {dep}: {e}")
             return jsonify({"error": "Contours indisponibles"}), 500
-        _DEP_GEO[dep] = {"code": dep, "name": DEPARTEMENTS[dep],
-                         "communes": [{"code": r.code_insee, "name": r.nom_commune, "shape": _rings_latlon(r.g)} for r in rows if r.g],
-                         "outline": _outline_safe(outline)}
+        geo = {"code": dep, "name": ZONES[dep],
+               "communes": [{"code": r.code_insee, "name": r.nom_commune, "shape": _rings_latlon(r.g)} for r in rows if r.g],
+               "outline": _outline_safe(outline)}
+        if not geo["communes"]:   # zone pas encore importée (Belgique) : ni gardée en mémoire ni mise en cache
+            resp = make_response(jsonify(geo)); resp.headers['Cache-Control'] = 'no-store'
+            return resp
+        _DEP_GEO[dep] = geo
     resp = make_response(jsonify(_DEP_GEO[dep]))
     resp.headers['Cache-Control'] = 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400'
     return resp
@@ -1334,7 +1369,7 @@ def commune_inaccessibles(code):
     calculée depuis OpenStreetMap, sans donnée Strava : mise en cache longue par le CDN."""
     grid = request.args.get('grid', type=int)
     profil = request.args.get('profil', 'tous')
-    if grid not in ALLOWED_GRID_SIZES or profil not in ('pied', 'velo', 'tous') or not re.fullmatch(r'[0-9AB]{5}', code or ''):
+    if grid not in ALLOWED_GRID_SIZES or profil not in ('pied', 'velo', 'tous') or not re.fullmatch(COMMUNE_RE, code or ''):
         return jsonify({"error": "Paramètres invalides"}), 400
     key = (code, grid, profil)
     if key not in _INACC_CACHE:
@@ -1420,7 +1455,7 @@ def commune_history():
     blocs de la commune traversés / blocs accessibles, avec les mêmes filtres."""
     if not session.get('access_token'): return jsonify({"error": "Login required"}), 401
     code = request.args.get('code', '')
-    if not re.fullmatch(r'[0-9AB]{5}', code): return jsonify({"error": "Commune invalide"}), 400
+    if not re.fullmatch(COMMUNE_RE, code): return jsonify({"error": "Commune invalide"}), 400
     if not DB_URL: return jsonify({"error": "Base indisponible"}), 503
     grid_meters = _grid_size()
     sel_year, sel_sport = request.args.get('year', 'all'), request.args.get('sport_type', 'all')
@@ -1513,29 +1548,33 @@ def api_lieux():
     resume = []
     for dep in base['deps']:
         d = lieux.departement(dep)
-        if d: resume.append({"code": dep, "name": DEPARTEMENTS.get(dep, dep), "total": len(d['lieux']), "collected": len(_lieux_pris(base, dep))})
+        if d: resume.append({"code": dep, "name": ZONES.get(dep, dep), "pays": pays_of(dep), "kind": zone_kind(dep),
+                             "total": len(d['lieux']), "collected": len(_lieux_pris(base, dep))})
     resume.sort(key=lambda r: (r['collected'], r['total']), reverse=True)
 
     com = lieux.commune(request.args.get('commune', ''))
     dep = com[2] if com else request.args.get('dep')
     absent = None
-    if dep not in DEPARTEMENTS or not lieux.departement(dep):
-        if dep in DEPARTEMENTS: absent = {"code": dep, "name": DEPARTEMENTS[dep]}   # pas encore calculé
+    if dep not in ZONES or not lieux.departement(dep):
+        if dep in ZONES: absent = {"code": dep, "name": ZONES[dep], "kind": zone_kind(dep)}   # pas encore calculé
         dep, com = (resume[0]['code'] if resume else None), None
     out = {"departements": resume,
-           "sans_donnees": [{"code": c, "name": DEPARTEMENTS.get(c, c)} for c in base['deps'] if not lieux.departement(c)],
+           "sans_donnees": [{"code": c, "name": ZONES.get(c, c), "kind": zone_kind(c)} for c in base['deps'] if not lieux.departement(c)],
            "categories": {k: {"label": v[0], "short": v[1], "icon": k} for k, v in lieux.CATEGORIES.items()},
            "ordre": list(lieux.CATEGORIES),    # ordre d'affichage (les clés d'un objet JSON sont triées)
            "rayon_m": lieux.RAYON_M, "source": "© contributeurs OpenStreetMap (ODbL)", "dep": None, "commune": None}
     out["absent"] = absent
     # Tous les départements déjà calculés, pour le menu (y compris ceux sans sortie)
     dispo = lieux.disponibles()
-    out["tous"] = [{"code": c, "name": DEPARTEMENTS[c], "total": dispo[c]} for c in DEPARTEMENTS if c in dispo]
+    out["tous"] = [{"code": c, "name": ZONES[c], "pays": pays_of(c), "kind": zone_kind(c), "total": dispo[c]} for c in ZONES if c in dispo]
     vus = set(base['deps']) | ({dep} if dep else set())
-    out["france"] = {"total": lieux.total_france(), "collected": sum(len(_lieux_pris(base, x)) for x in vus)}
+    # Compteur par pays (France, Belgique) : lieux du pays, et ceux débloqués
+    out["pays"] = {p: {"name": n, "total": sum(v for c, v in dispo.items() if pays_of(c) == p),
+                       "collected": sum(len(_lieux_pris(base, x)) for x in vus if pays_of(x) == p)} for p, n in PAYS.items()}
+    out["france"] = out["pays"]["FR"]
     if dep:
         d, pris = lieux.departement(dep), _lieux_pris(base, dep)
-        out["dep"] = {"code": dep, "name": DEPARTEMENTS.get(dep, dep), "communes": d['communes'],
+        out["dep"] = {"code": dep, "name": ZONES.get(dep, dep), "pays": pays_of(dep), "kind": zone_kind(dep), "communes": d['communes'],
                       "lieux": [[r[0], r[1], r[2], r[4], r[5], r[6], r[7], r[8], pris.get(i)] for i, r in enumerate(d['lieux'])]}
         if com: out["commune"] = {"code": com[0], "name": com[1], "bbox": com[3]}
     return jsonify(out)
@@ -1544,14 +1583,14 @@ def api_lieux():
 def api_lieux_communes():
     """Recherche de commune sur toute la France (donnée publique OpenStreetMap, sans donnée Strava)."""
     if not session.get('access_token'): return jsonify({"error": "Login required"}), 401
-    res = [{"code": c, "name": n, "dep": d, "dep_name": DEPARTEMENTS.get(d, d), "lieux": nb}
+    res = [{"code": c, "name": n, "dep": d, "dep_name": ZONES.get(d, d), "pays": pays_of(c), "lieux": nb}
            for c, n, d, _, nb, _n in lieux.chercher(request.args.get('q', ''))]
     return jsonify({"communes": res})
 
 @app.route('/api/commune/<code>/contour')
 def commune_contour(code):
     """Contour simplifié d'une commune (donnée publique) : mis en cache longue durée par le CDN."""
-    if not re.fullmatch(r'[0-9AB]{5}', code or ''): return jsonify({"error": "Paramètres invalides"}), 400
+    if not re.fullmatch(COMMUNE_RE, code or ''): return jsonify({"error": "Paramètres invalides"}), 400
     if not DB_URL: return jsonify({"code": code, "shape": []})
     try:
         with _engine().connect() as conn:
@@ -1770,7 +1809,8 @@ def _activities_data(sel_year, sel_sport, grid_meters):
         seen_names = defaultdict(int)
         for c in final_cities_list: seen_names[c['name']] += 1
         for c in final_cities_list:
-            if seen_names[c['name']] > 1 and c['dep']: c['name'] = f"{c['name']} ({c['dep']})"
+            if seen_names[c['name']] > 1 and c['dep']:
+                c['name'] = f"{c['name']} ({ZONES.get(c['dep'], c['dep']) if pays_of(c['dep']) == 'BE' else c['dep']})"
         data["top_municipalities"] = sorted(final_cities_list, key=lambda x: x['stats']['blocks'], reverse=True)
         if precomputed: _outlines_for(data["top_municipalities"][:OUTLINES_SENT])
         # Réponse légère (limite de 4,5 Mo de Vercel) : contours envoyés pour les 150 premières communes seulement,
@@ -1778,8 +1818,16 @@ def _activities_data(sel_year, sel_sport, grid_meters):
         for c in data["top_municipalities"][OUTLINES_SENT:]: c["outline"] = None
         data["departements"] = departements_summary(final_cities_list)
         # Vue France : total de communes (donnée publique) et nombre de départements, pour « 87/34 935 » et « 6/101 »
-        data["france"] = {"communes": sum(dep_totals().values()), "departements": len(DEPARTEMENTS),
-                          "at100": sum(1 for c in final_cities_list if c['stats']['percent'] >= 100)}
+        # Vue Pays : la même chose pour la Belgique (provinces). « pays » liste les pays où l'athlète a des communes.
+        totals = dep_totals()
+        data["pays"] = {}
+        for p, nom in PAYS.items():
+            mine = [c for c in final_cities_list if pays_of(c.get('code')) == p and c.get('code')]
+            data["pays"][p] = {"name": nom, "communes": sum(v for z, v in totals.items() if pays_of(z) == p),
+                               "zones": len(zones_of_pays(p)) if p == 'BE' else len(DEPARTEMENTS),
+                               "visited": len(mine), "at100": sum(1 for c in mine if c['stats']['percent'] >= 100)}
+        data["france"] = {"communes": data["pays"]["FR"]["communes"], "departements": len(DEPARTEMENTS),
+                          "at100": data["pays"]["FR"]["at100"]}
 
         if scores_to_save and ENABLE_LEADERBOARD:
             try:
@@ -2212,6 +2260,73 @@ def admin_communes():
     ready = all(pretes.get(str(g_)) for g_ in ALLOWED_GRID_SIZES) if isinstance(pretes, dict) else False
     return jsonify({"total": int(total), "done": int(done), "ready": ready,
                     "at": pretes.get('at') if isinstance(pretes, dict) else None})
+
+# ------------------------------------------------------------
+# Belgique : import des communes dans Supabase (contours calculés chaque mois depuis OpenStreetMap)
+# ------------------------------------------------------------
+# Le calcul mensuel (tools/acces) écrit data/acces/communes_be.json.gz : code (« BE » + INS), nom, contour.
+# Le bouton « Belgique » de l'admin les ajoute à la table communes, par paquets (limite de 10 s de Vercel).
+# Rien d'autre à faire : les blocs, le % et les provinces suivent. « Préparer les communes » accélère ensuite le calcul.
+BE_FILE = os.path.join(acces.DATA_DIR, 'communes_be.json.gz')
+BE_BATCH = 40
+_BE_DATA = {}
+
+def _be_data():
+    if 'rows' not in _BE_DATA:
+        import gzip
+        try:
+            with gzip.open(BE_FILE, 'rt', encoding='utf-8') as fh: d = json.load(fh)
+            _BE_DATA.update(rows=d['communes'], maj=d.get('maj'))
+        except (OSError, ValueError, KeyError):
+            return {'rows': [], 'maj': None}
+    return _BE_DATA
+
+def _be_reset_caches():
+    """Après un import : totaux et contours recalculés (communes ajoutées, fusionnées ou retirées)."""
+    _DEP_TOTALS.clear()
+    for z in PROVINCES:
+        _DEP_GEO.pop(z, None); _FRANCE_GEO.pop(z, None)
+    with _engine().begin() as conn:
+        conn.execute(text("DELETE FROM app_kv WHERE key LIKE 'geo_dep:BE%'"))
+
+@app.route('/api/admin/belgique', methods=['GET', 'POST'])
+def admin_belgique():
+    """GET : état (fichier du calcul mensuel, communes déjà en base). POST {"offset": n} : importe un paquet."""
+    if not is_admin(): return jsonify({"error": "Introuvable"}), 404
+    if not DB_URL: return jsonify({"error": "Base indisponible"}), 503
+    d = _be_data()
+    rows = d['rows']
+    if request.method == 'POST':
+        if not _csrf_ok(request.headers.get('X-CSRF')): abort(400)
+        if not rows: return jsonify({"error": "Fichier des communes belges absent : lancez d'abord le calcul mensuel sur GitHub."}), 409
+        off = max(0, int((request.get_json(silent=True) or {}).get('offset') or 0))
+        part = rows[off:off + BE_BATCH]
+        try:
+            with _engine().begin() as conn:
+                for code, nom, g in part:
+                    conn.execute(text("DELETE FROM communes WHERE code_insee = :c"), {"c": code})
+                    conn.execute(text("""INSERT INTO communes (code_insee, nom_commune, geometry)
+                                         VALUES (:c, :n, ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON(:g), 4326)), 3)))"""),
+                                 {"c": code, "n": nom, "g": json.dumps(g)})
+                    conn.execute(text("DELETE FROM commune_blocs WHERE code_insee = :c"), {"c": code})   # contour peut-être changé
+                if off + BE_BATCH >= len(rows):
+                    # Communes disparues (fusions) : retirées
+                    codes = [r[0] for r in rows]
+                    conn.execute(text("DELETE FROM commune_blocs WHERE code_insee LIKE 'BE%' AND NOT (code_insee = ANY(:c))"), {"c": codes})
+                    conn.execute(text("DELETE FROM communes WHERE code_insee LIKE 'BE%' AND NOT (code_insee = ANY(:c))"), {"c": codes})
+        except Exception as e:
+            print(f"Import des communes belges : {e}")
+            return jsonify({"error": f"Import impossible : {str(e)[:300]}"}), 500
+        nxt = off + len(part)
+        if nxt >= len(rows): _be_reset_caches()
+        return jsonify({"done": nxt, "total": len(rows), "finished": nxt >= len(rows)})
+    try:
+        with _engine().connect() as conn:
+            en_base = conn.execute(text("SELECT count(DISTINCT code_insee) FROM communes WHERE code_insee LIKE 'BE%'")).scalar() or 0
+    except Exception:
+        en_base = None
+    return jsonify({"file": len(rows), "maj": d.get('maj'), "db": en_base,
+                    "acces": sum(1 for z in PROVINCES if acces.inaccessibles(z, 250) is not None)})
 
 def _cities_precomputed(cell_acts, grid_meters, dlat, profil, segs, act_dates):
     """Communes visitées, toutes, sans plafond. Chaque bloc visité est rattaché à la commune qui contient son
@@ -2693,19 +2808,30 @@ def _annee_territoires(res, year, before, upto, cells_y, dlat, grid_m, zone_cell
         n0 = sum(1 for c in cs if c['stats']['first'] < ys)
         total = max(totals.get(dep, 0), n1, 1)
         if n0 == 0: nouveaux.add(dep)   # aucune commune de ce département explorée avant l'année
-        deps.append({"code": dep, "name": DEPARTEMENTS.get(dep, dep), "percent": round(n1 / total * 100, 1),
-                     "points": round((n1 - n0) / total * 100, 1), "communes": n1})
+        deps.append({"code": dep, "name": ZONES.get(dep, dep), "pays": pays_of(dep), "kind": zone_kind(dep),
+                     "percent": round(n1 / total * 100, 1), "points": round((n1 - n0) / total * 100, 1), "communes": n1})
     deps.sort(key=lambda d: (d['percent'], d['communes']), reverse=True)
     res["departements_total"] = len(deps)
     res["departements"] = deps[:4]
     # Vue France de l'année : départements parcourus pendant l'année (nouveaux = aucune commune explorée avant),
     # et communes explorées à la fin de l'année sur le total national (donnée publique)
-    res["france"] = {
-        "deps": [{"code": d['code'], "percent": d['percent'], "new": d['code'] in nouveaux} for d in deps],
-        "deps_year": len(deps), "deps_new": len(nouveaux), "deps_total": len(DEPARTEMENTS),
-        "communes": sum(1 for c in cities if c['stats'].get('first') and c['stats']['first'] <= ye),
-        "communes_new": res["chiffres"]["new_communes"], "total": sum(totals.values()),
-    }
+    def vue_pays(p):
+        dp = [d for d in deps if d['pays'] == p]
+        cs = [c for c in cities if pays_of(c.get('code')) == p and c['stats'].get('first')]
+        firsts = sorted(c['stats']['first'] for c in cs)
+        return {
+            "deps": [{"code": d['code'], "percent": d['percent'], "new": d['code'] in nouveaux} for d in dp],
+            "deps_year": len(dp), "deps_new": sum(1 for d in dp if d['code'] in nouveaux),
+            "deps_total": len(zones_of_pays(p)) if p == 'BE' else len(DEPARTEMENTS),
+            "communes": sum(1 for f in firsts if f <= ye),
+            "communes_new": sum(1 for f in firsts if ys <= f <= ye),
+            "total": sum(v for z, v in totals.items() if pays_of(z) == p),
+            # Tout premier passage dans le pays pendant l'année (« Premier passage en Belgique en mars »)
+            "premier": firsts[0] if firsts and ys <= firsts[0] <= ye else None,
+        }
+    res["france"] = vue_pays('FR')
+    # Belgique : seulement si l'athlète y a couru pendant l'année
+    res["belgique"] = vue_pays('BE') if any(d['pays'] == 'BE' for d in deps) else None
 
 @app.route('/annee')
 def annee_page():
@@ -2843,7 +2969,7 @@ def compute_export():
             for i, date in pris.items():
                 r = d['lieux'][i]
                 lieux_rows.append([r[6], lieux.CATEGORIES.get(r[4], (r[4],))[0], 'oui' if r[5] else 'non',
-                                   d['communes'].get(r[7], ''), DEPARTEMENTS.get(dep, dep), _d_fr(date),
+                                   d['communes'].get(r[7], ''), ZONES.get(dep, dep), _d_fr(date),
                                    _fr(r[1], 5), _fr(r[2], 5), _wiki_url(r[8])])
                 lieux_par_jour[date].append(r[6])
     except Exception as e:
@@ -2851,17 +2977,17 @@ def compute_export():
     lieux_rows.sort(key=lambda r: (r[5][6:] + r[5][3:5] + r[5][:2], r[0]))
 
     # ============ Photos du jour ============
-    files['communes.csv'] = _csv([[c['name'], c['code'], DEPARTEMENTS.get(c['dep'], c['dep']), _fr(c['stats']['percent'], 1),
+    files['communes.csv'] = _csv([[c['name'], c['code'], ZONES.get(c['dep'], c['dep']), _fr(c['stats']['percent'], 1),
                                    c['stats']['blocks'], c['stats']['total_blocks'], _fr(c['stats'].get('km', 0), 1),
                                    c['stats'].get('activities', 0), _d_fr(c['stats'].get('first')), _d_fr(c['stats'].get('last'))]
                                   for c in sorted(cities, key=lambda c: c['stats']['percent'], reverse=True)],
-                                 ['Commune', 'Code INSEE', 'Département', '% exploré', 'Blocs explorés', 'Blocs au total',
+                                 ['Commune', 'Code', 'Département ou province', '% exploré', 'Blocs explorés', 'Blocs au total',
                                   'Km dans la commune', 'Sorties', 'Première sortie', 'Dernière sortie'])
     files['departements.csv'] = _csv([[d['name'], d['code'], d['visited'], d['total'], _fr(d['percent'], 1), d['at100'], d['over50']]
                                       for d in data.get('departements', [])],
-                                     ['Département', 'Code', 'Communes visitées', 'Communes au total', '% des communes visitées',
+                                     ['Département ou province', 'Code', 'Communes visitées', 'Communes au total', '% des communes visitées',
                                       'Communes à 100 %', 'Communes à 50 % ou plus'])
-    files['lieux.csv'] = _csv(lieux_rows, ['Lieu', 'Catégorie', 'Monument historique', 'Commune', 'Département',
+    files['lieux.csv'] = _csv(lieux_rows, ['Lieu', 'Catégorie', 'Monument historique', 'Commune', 'Département ou province',
                                            'Date de déblocage', 'Latitude', 'Longitude', 'Wikipédia ou Wikidata'])
     sp = defaultdict(lambda: {"n": 0, "km": 0.0})
     for x in acts: sp[x['a']['type']]['n'] += 1; sp[x['a']['type']]['km'] += x['km']
@@ -2905,8 +3031,8 @@ def compute_export():
         for m in mois:
             if m < firsts[0]: continue
             n = sum(1 for f in firsts if f <= m)
-            rows.append([m, DEPARTEMENTS.get(dep, dep), dep, n, total, _fr(n / total * 100, 1)])
-    files['evolution_departements.csv'] = _csv(rows, ['Mois', 'Département', 'Code', 'Communes visitées (cumul)',
+            rows.append([m, ZONES.get(dep, dep), dep, n, total, _fr(n / total * 100, 1)])
+    files['evolution_departements.csv'] = _csv(rows, ['Mois', 'Département ou province', 'Code', 'Communes visitées (cumul)',
                                                       'Communes au total', '% des communes visitées'])
 
     # % par commune, fin de chaque mois (communes explorées à 5 % ou plus)
@@ -3033,7 +3159,7 @@ def compute_export():
         if gg is None: continue
         simp = shp_transform(lambda x, y, z=None: (round(y, 5), round(x, 5)), gg.simplify(0.0002, preserve_topology=True))
         feats.append({"type": "Feature", "geometry": simp.__geo_interface__,
-                      "properties": {"nom": c['name'], "code_insee": c['code'], "departement": DEPARTEMENTS.get(c['dep'], c['dep']),
+                      "properties": {"nom": c['name'], "code_insee": c['code'], "departement": ZONES.get(c['dep'], c['dep']),
                                      "pourcentage": c['stats']['percent'], "blocs": c['stats']['blocks'], "blocs_total": c['stats']['total_blocks']}})
     files['communes.geojson'] = json.dumps({"type": "FeatureCollection", "features": feats}, ensure_ascii=False, separators=(',', ':'))
 
@@ -3169,7 +3295,7 @@ JOURS_COURTS = ['L', 'M', 'M', 'J', 'V', 'S', 'D']
 
 def _devine_dep(code):
     d = dep_of(code)
-    return {"dep": d, "dep_name": DEPARTEMENTS.get(d, d)}
+    return {"dep": d, "dep_name": ZONES.get(d, d), "kind": zone_kind(d), "pays": pays_of(d)}
 
 def _devine_pool():
     """Communes de l'utilisateur explorées à 5 % ou plus : {code: stats + nom}."""
@@ -3395,7 +3521,7 @@ def api_devine_repondre():
     if not session.get('access_token'): return jsonify({"error": "Login required"}), 401
     if not _devine_csrf_ok(): return jsonify({"error": "Session expirée, rechargez la page."}), 400
     code = str((request.get_json(silent=True) or {}).get('code') or '')
-    if not re.fullmatch(r'[0-9AB]{5}', code): return jsonify({"error": "Choisissez une commune dans la liste."}), 400
+    if not re.fullmatch(COMMUNE_RE, code): return jsonify({"error": "Choisissez une commune dans la liste."}), 400
     aid, today = session.get('athlete_id'), _today_paris()
     if not (DB_URL and aid): return jsonify({"error": "Réponse non enregistrée, réessayez."}), 503
     try:
@@ -3806,8 +3932,17 @@ _DEP_DANS = {
     '95': 'dans le ', '971': 'en ', '972': 'en ', '973': 'en ', '974': 'à ', '976': 'à ',
 }
 
+# Belgique : « province de » quand le nom est aussi celui d'une ville (Liège, Namur, Anvers) ou d'un pays (Luxembourg)
+_PROV_DANS = {
+    'BEVAN': "dans la province d'Anvers", 'BEVLI': 'dans le Limbourg', 'BEVOV': 'en Flandre-Orientale',
+    'BEVWV': 'en Flandre-Occidentale', 'BEVBR': 'dans le Brabant flamand', 'BEWBR': 'dans le Brabant wallon',
+    'BEWHT': 'dans le Hainaut', 'BEWLG': 'dans la province de Liège', 'BEWLX': 'dans la province de Luxembourg',
+    'BEWNA': 'dans la province de Namur', 'BEBRU': 'à Bruxelles',
+}
+
 def _dep_dans(dep):
-    nom = DEPARTEMENTS.get(dep)
+    if dep in _PROV_DANS: return _PROV_DANS[dep]
+    nom = ZONES.get(dep)
     if not nom: return None
     return _DEP_DANS.get(dep, 'dans le département ') + nom
 
@@ -3862,6 +3997,12 @@ def _sig_pick(run_cells, new_cells, later_new, code_of, names, stats, dep_codes,
 
     gained = sorted((c for c in known if new_n.get(c)), key=lambda c: (-new_n[c], -run_n[c], c))
     fresh = [c for c in gained if before(c) <= 0]
+    # 0. Premier passage dans un pays (Belgique, ou France pour un athlète belge), s'il avait déjà exploré ailleurs
+    for c in fresh:
+        p = pays_of(c)
+        du_pays = [x for x in stats if pays_of(x) == p]
+        if all(before(x) <= 0 for x in du_pays) and any(before(x) > 0 for x in stats if pays_of(x) != p):
+            return {'kind': 'pays', 'text': f"1er passage en {PAYS[p]}"}
     # 1. Premier passage dans un département (toutes ses communes visitées le sont pour la première fois)
     deps = []
     for c in fresh:

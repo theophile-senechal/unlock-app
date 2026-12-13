@@ -35,7 +35,7 @@ def main(src, out):
         for dep, n in d['communes'].items(): nb_communes[dep] = max(nb_communes[dep], n)
     # On n'écrit que les départements dont le fichier a été calculé : les communes voisines présentes
     # dans un autre fichier servent seulement à compléter (sinon un département incomplet écraserait l'ancien)
-    deps = sorted({d['principal'] for d in parts})
+    deps = sorted({x for d in parts for x in (d['principal'] if isinstance(d['principal'], list) else [d['principal']])})
     absents = sorted(set(nb_communes) - set(deps))
     if absents: print('Vus seulement comme voisins (fichier précédent conservé) :', ' '.join(absents))
 
@@ -58,8 +58,9 @@ def main(src, out):
             acces.write_file(os.path.join(out, f'{dep}_{size}.bin'), res['pied'], res['velo'])
             e = index['departements'].setdefault(dep, {})
             e[str(size)] = {'blocs': int(len(tous)), 'pied': int(len(res['pied'])), 'velo': int(len(res['velo']))}
-            e['communes'] = int(next(d['communes'][dep] for d in parts if d['principal'] == dep))
+            e['communes'] = int(max(d['communes'].get(dep, 0) for d in parts))
     ecrire_lieux(parts, deps, os.path.join(os.path.dirname(os.path.abspath(out)), 'lieux'))
+    ecrire_contours_be(parts, out)
     index.update({'maj': datetime.date.today().isoformat(), 'marge_m': acces.MARGE_M,
                   'fichiers': len(paths), 'source': '© contributeurs OpenStreetMap (ODbL)'})
     json.dump(index, open(index_path, 'w'), ensure_ascii=False, indent=1, sort_keys=True)
@@ -111,7 +112,30 @@ def ecrire_lieux(parts, deps, out):
 
 
 def acces_dep(code):
-    return code[:3] if code.startswith('97') else code[:2]
+    return acces.zone_of(code)
+
+
+def ecrire_contours_be(parts, out):
+    """data/acces/communes_be.json.gz : code, nom et contour de chaque commune belge, pour l'import dans Supabase
+    (bouton « Belgique » de l'admin). Rien n'est écrit si aucun fichier belge n'a été calculé ce mois-ci."""
+    import gzip
+    rows = {}
+    for d in parts:
+        for code, g in d.get('contours', {}).items():
+            rows[code] = [code, d.get('noms', {}).get(code, code), _arrondi(g)]
+    if not rows: return
+    data = {'v': 1, 'maj': datetime.date.today().isoformat(), 'source': '© contributeurs OpenStreetMap (ODbL)',
+            'communes': [rows[c] for c in sorted(rows)]}
+    with gzip.open(os.path.join(out, 'communes_be.json.gz'), 'wt', encoding='utf-8') as fh:
+        json.dump(data, fh, ensure_ascii=False, separators=(',', ':'))
+    print(f'Communes belges : {len(rows)} contours')
+
+
+def _arrondi(g):
+    """Coordonnées arrondies à 6 décimales (~10 cm) : fichier plus léger."""
+    def r(c):
+        return [round(c[0], 6), round(c[1], 6)] if isinstance(c[0], (int, float)) else [r(x) for x in c]
+    return {'type': g['type'], 'coordinates': r(g['coordinates'])}
 
 
 if __name__ == '__main__':

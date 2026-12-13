@@ -23,6 +23,36 @@ PIED = {'Run', 'TrailRun', 'Hike', 'Walk', 'Snowshoe'}
 VELO = {'Ride', 'GravelRide', 'E-BikeRide', 'Velomobile', 'MountainBikeRide', 'EMountainBikeRide'}
 
 
+# ---------------------------------------------------------------- Pays et zones (départements, provinces)
+# Communes : code INSEE en France (« 44109 », « 2A004 »), « BE » + code INS (Statbel) en Belgique (« BE21004 »).
+# Zone : département en France (« 44 », « 2A », « 974 »), province en Belgique (« BEWHT » = Hainaut), d'après les
+# premiers chiffres du code INS. Partagé par l'app et le calcul mensuel (mêmes noms de fichiers data/acces/<zone>_<taille>.bin).
+_BE_ZONES = {'1': 'BEVAN', '3': 'BEVWV', '4': 'BEVOV', '5': 'BEWHT', '6': 'BEWLG', '7': 'BEVLI', '8': 'BEWLX', '9': 'BEWNA'}
+_BE_ZONES2 = {'21': 'BEBRU', '23': 'BEVBR', '24': 'BEVBR', '25': 'BEWBR'}
+
+
+def pays_of(code):
+    """'BE' ou 'FR' pour un code de commune ou de zone."""
+    return 'BE' if str(code or '').startswith('BE') else 'FR'
+
+
+def zone_of(code):
+    """Département (France) ou province (Belgique) d'une commune."""
+    if not code: return None
+    code = str(code)
+    if code.startswith('BE'):
+        n = code[2:]
+        return _BE_ZONES2.get(n[:2]) or _BE_ZONES.get(n[:1])
+    return code[:3] if code.startswith('97') else code[:2]
+
+
+def zone_prefixes(zone):
+    """Débuts de code des communes d'une zone, pour « code_insee LIKE ANY(...) »."""
+    if str(zone).startswith('BE'):
+        return [f'BE{k}%' for k, v in {**_BE_ZONES, **_BE_ZONES2}.items() if v == zone]
+    return [f'{zone}%']
+
+
 def profil_of(sport):
     """'pied', 'velo' ou 'tous' (filtre « Tous les sports » : accessible à pied OU à vélo)."""
     if sport in PIED: return 'pied'

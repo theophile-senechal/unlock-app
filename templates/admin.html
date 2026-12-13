@@ -184,6 +184,19 @@
           <div class="cap__side" id="wh-side"></div>
         </section>
 
+        <!-- Belgique : communes importées depuis le calcul mensuel OpenStreetMap -->
+        <section class="surface cap" aria-labelledby="be-t" id="be-card" hidden>
+          <div>
+            <h2 class="cap__label" id="be-t">Belgique</h2>
+            <div class="cap__big"><span id="be-db">–</span><small id="be-of"></small></div>
+            <p class="kpi__help" id="be-sub" style="margin-top:6px"></p>
+            <div class="pr-actions">
+              <button type="button" class="btn btn--primary btn--sm" id="be-go">Importer les communes</button>
+            </div>
+          </div>
+          <div class="cap__side" id="be-side"></div>
+        </section>
+
         <!-- KPI -->
         <div class="kpis5">
           <div class="surface kpi"><span class="kpi__label">Actifs aujourd'hui</span><span class="kpi__val" id="k-today">–</span><span class="kpi__sub" id="k-today-sub"></span><span class="kpi__help">Utilisateurs venus depuis minuit</span></div>
@@ -295,7 +308,7 @@
   /* Stockage de la base : remplissage, plus grosses tables, paliers de rotation */
   const TABLE_NOMS = { activities: 'Sorties en cache', communes: 'Contours des communes', usage_events: 'Mesure d\u2019usage (brut)',
     usage_sessions: 'Mesure d\u2019usage (sessions)', usage_jours: 'Mesure d\u2019usage (jours)', usage_profils: 'Mesure d\u2019usage (profils)',
-    usage_premieres: 'Mesure d\u2019usage (premières fois)', app_kv: 'Réglages et contours de France', commune_blocs: 'Communes précalculées',
+    usage_premieres: 'Mesure d\u2019usage (premières fois)', app_kv: 'Réglages et contours des pays', commune_blocs: 'Communes précalculées',
     strava_users: 'Comptes', devine_parties: 'Devine la commune', app_events: 'Journal', app_daily_stats: 'Courbes du tableau de bord', spatial_ref_sys: 'PostGIS (système)' };
   function renderDb(d) {
     $('db-card').hidden = false;
@@ -400,15 +413,56 @@
   $('wh-on').addEventListener('click', () => whCall('POST'));
   $('wh-off').addEventListener('click', () => whCall('DELETE'));
 
+  function renderBe(b) {
+    $('be-card').hidden = false;
+    $('be-db').textContent = b.db == null ? '–' : fmt(b.db);
+    $('be-of').textContent = b.file ? ` / ${fmt(b.file)} communes` : ' communes';
+    $('be-sub').textContent = b.maj ? `Fichier du calcul mensuel du ${new Date(b.maj + 'T12:00:00').toLocaleDateString('fr-FR')}` : 'Fichier pas encore calculé';
+    $('be-go').disabled = !b.file;
+    $('be-go').textContent = b.db && b.db >= b.file ? 'Réimporter les communes' : 'Importer les communes';
+    const side = [];
+    if (!b.file) side.push(`<div class="callout callout--warn">${Unlock.icon('clock', 'i callout__i')}<span>Lance le calcul mensuel sur GitHub (Actions, « Blocs inaccessibles », Run workflow). Il produit les communes belges, leurs blocs sans chemin et leurs lieux.</span></div>`);
+    else if (!b.db) side.push(`<div class="callout callout--warn">${Unlock.icon('alert', 'i callout__i')}<span>Les communes belges ne sont pas encore dans la base. Clique sur « Importer les communes ». La préparation des communes et les contours des provinces suivent tout seuls.</span></div>`);
+    else side.push(`<div class="callout">${Unlock.icon('check-circle', 'i callout__i')}<span>${fmt(b.db)} communes belges dans la base. Blocs sans chemin calculés pour ${fmt(b.acces)} provinces sur 11.</span></div>`);
+    $('be-side').innerHTML = side.join('');
+  }
+  $('be-go').addEventListener('click', async () => {
+    Unlock.busy.on('Import des communes belges');
+    try {
+      let off = 0, r;
+      do {
+        const res = await fetch('/api/admin/belgique', { method: 'POST', credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF': (window.UNLOCK_CONFIG || {}).csrf || '' }, body: JSON.stringify({ offset: off }) });
+        r = await res.json(); if (!res.ok) throw new Error(r.error || res.status);
+        off = r.done; Unlock.busy.on('Import des communes belges', `${fmt(r.done)} / ${fmt(r.total)}`);
+      } while (!r.finished);
+      // Contours des 11 provinces calculés tout de suite, pour que personne n'attende à la première ouverture de la carte
+      Unlock.busy.on('Contours des provinces');
+      for (let k = 0; k < 30; k++) {
+        const g = await Unlock.getJSON('/api/france/geo?v=1&pays=BE');
+        Unlock.busy.on('Contours des provinces', `${fmt(g.departements.length)} / 11`);
+        if (g.complete) break;
+      }
+      renderBe(await Unlock.getJSON('/api/admin/belgique'));
+    } catch (e) { Unlock.toast(String(e.message || e), 'alert', 6000); Unlock.busy.off(); return; }
+    Unlock.busy.off();
+    // Puis la préparation des communes (blocs sans chemin), qui reprend aux communes belges
+    Unlock.toast('Communes belges importées. Préparation des communes en cours, garde la page ouverte.', 'check-circle', 6000);
+    $('pr-card') && $('pr-card').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    await runPrep(false);
+  });
+
   async function load() {
     if (first) Unlock.loader.show(['Chargement du tableau de bord…']); else Unlock.busy.on('Actualisation du tableau de bord');
     try {
-      const [s, db, pr, wh] = await Promise.all([Unlock.getJSON('/api/admin/stats'), Unlock.getJSON('/api/admin/stockage').catch(() => null),
-        Unlock.getJSON('/api/admin/communes').catch(() => null), Unlock.getJSON('/api/admin/webhook').catch(() => null)]);
+      const [s, db, pr, wh, be] = await Promise.all([Unlock.getJSON('/api/admin/stats'), Unlock.getJSON('/api/admin/stockage').catch(() => null),
+        Unlock.getJSON('/api/admin/communes').catch(() => null), Unlock.getJSON('/api/admin/webhook').catch(() => null),
+        Unlock.getJSON('/api/admin/belgique').catch(() => null)]);
       render(s);
       if (db) renderDb(db);
       if (pr && !prRunning) renderPrep(pr);
       if (wh && !wh.error) renderWh(wh);
+      if (be && !be.error) renderBe(be);
       $('updated').textContent = 'Actualisé à ' + new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
     } catch (e) { Unlock.toast('Impossible de charger le tableau de bord.', 'alert'); }
     finally { if (first) { Unlock.loader.hide(); first = false; } Unlock.busy.off(); }

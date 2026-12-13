@@ -28,13 +28,16 @@ _HORS = ('', 'memorial', 'wayside_cross', 'bunker', 'wreck', 'aircraft', 'ship',
 
 
 def est_mh(t):
-    return 'ref:mhs' in t or 'mhs' in t.get('heritage:operator', '')
+    """Monument historique en France, patrimoine protégé en Belgique (Flandre, Wallonie, Bruxelles)."""
+    op = t.get('heritage:operator', '').lower()
+    return 'ref:mhs' in t or 'mhs' in op or 'ref:OnroerendErfgoed' in t or \
+        any(x in op for x in ('onroerend', 'awap', 'awp', 'urban.brussels'))
 
 
 def wiki_of(t):
     """'fr:Titre' (Wikipédia en français) ou 'Q123' (Wikidata), sinon ''."""
     w = t.get('wikipedia', '')
-    if w.startswith('fr:'): return w[:120]
+    if w.startswith(('fr:', 'nl:')): return w[:120]
     q = t.get('wikidata', '')
     return q if re.fullmatch(r'Q\d+', q or '') else ''
 
@@ -45,7 +48,7 @@ def classer(t):
     if not nom or _GENERIQUE.match(nom): return None
     h, tour, am, le, nat = t.get('historic', ''), t.get('tourism', ''), t.get('amenity', ''), t.get('leisure', ''), t.get('natural', '')
     mh = est_mh(t)
-    wp = t.get('wikipedia', '').startswith('fr:')
+    wp = t.get('wikipedia', '').startswith(('fr:', 'nl:'))   # néerlandais : lieux de Flandre et de Bruxelles
     # Protégé, ou article Wikipédia en français (un simple identifiant Wikidata vient souvent d'imports automatiques)
     notable = mh or wp
 
